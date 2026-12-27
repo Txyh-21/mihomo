@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release tag (e.g. v1.19.36-r1; leave empty to auto-increment <base>-rN)"
+        description: "Release tag (e.g. v1.19.36-txyh; leave empty to derive <upstream>-txyh)"
         required: false
         type: string
       notes:
@@ -13,7 +13,7 @@ on:
         type: string
   push:
     tags:
-      - "v*-r*"
+      - "v*-txyh*"
 
 permissions:
   contents: write
@@ -34,16 +34,18 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          BASE_TAG="$(git describe --tags --abbrev=0 --match 'v*' --exclude '*-r*' --exclude '*-proxy-ip-pool' 2>/dev/null || echo v1.19.36)"
+          BASE_TAG="$(git describe --tags --abbrev=0 --match 'v*' --exclude '*-txyh*' --exclude '*-r*' --exclude '*-proxy-ip-pool' 2>/dev/null || echo v1.19.36)"
 
           if [[ "${GITHUB_REF_TYPE:-}" == "tag" ]]; then
             RELEASE_TAG="${GITHUB_REF_NAME}"
           elif [[ -n "${{ inputs.version }}" ]]; then
             RELEASE_TAG="${{ inputs.version }}"
+          elif ! git rev-parse -q --verify "refs/tags/${BASE_TAG}-txyh" >/dev/null; then
+            RELEASE_TAG="${BASE_TAG}-txyh"
           else
-            LAST_REV="$(git tag --list "${BASE_TAG}-r*" | sed -E "s/^${BASE_TAG}-r([0-9]+)$/\1/" | sort -n | tail -n 1 || true)"
-            NEXT_REV="$(( ${LAST_REV:-0} + 1 ))"
-            RELEASE_TAG="${BASE_TAG}-r${NEXT_REV}"
+            LAST_REV="$(git tag --list "${BASE_TAG}-txyh.*" | sed -E "s/^${BASE_TAG}-txyh\.([0-9]+)$/\1/" | sort -n | tail -n 1 || true)"
+            NEXT_REV="$(( ${LAST_REV:-1} + 1 ))"
+            RELEASE_TAG="${BASE_TAG}-txyh.${NEXT_REV}"
           fi
 
           echo "BASE_TAG=${BASE_TAG}" >> "${GITHUB_ENV}"
@@ -55,7 +57,7 @@ jobs:
           elif [[ -s RELEASE_NOTES.md ]]; then
             cp RELEASE_NOTES.md "${NOTES_FILE}"
           else
-            PREV_TAG="$(git tag --list 'v*-r*' --sort=-v:refname | grep -vxF "${RELEASE_TAG}" | head -n 1 || true)"
+            PREV_TAG="$(git tag --list 'v*-txyh*' 'v*-r*' --sort=-v:refname | grep -vxF "${RELEASE_TAG}" | head -n 1 || true)"
             {
               echo "### 本次更新内容（${RELEASE_TAG}）"
               echo ""
@@ -77,10 +79,9 @@ jobs:
           GOAMD64: v1
         run: |
           set -euo pipefail
-          SHORT_SHA="${GITHUB_SHA::8}"
           BUILD_TIME="$(date -u)"
           go build -trimpath -tags with_gvisor \
-            -ldflags "-X 'github.com/metacubex/mihomo/constant.Version=${RELEASE_TAG}-${SHORT_SHA}' -X 'github.com/metacubex/mihomo/constant.BuildTime=${BUILD_TIME}' -w -s -buildid=" \
+            -ldflags "-X 'github.com/metacubex/mihomo/constant.Version=${RELEASE_TAG}' -X 'github.com/metacubex/mihomo/constant.BuildTime=${BUILD_TIME}' -w -s -buildid=" \
             -o mihomo-windows-amd64.exe .
           zip -9 "mihomo-windows-amd64-${RELEASE_TAG}.zip" mihomo-windows-amd64.exe
           sha256sum mihomo-windows-amd64.exe "mihomo-windows-amd64-${RELEASE_TAG}.zip" > SHA256SUMS.txt
