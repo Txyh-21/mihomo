@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release tag (e.g. v1.19.36-txyh; leave empty to derive <upstream>-txyh)"
+        description: "Release tag (e.g. v1.19.36-1-txyh; leave empty to derive <upstream>-<k>-txyh)"
         required: false
         type: string
       notes:
@@ -40,12 +40,10 @@ jobs:
             RELEASE_TAG="${GITHUB_REF_NAME}"
           elif [[ -n "${{ inputs.version }}" ]]; then
             RELEASE_TAG="${{ inputs.version }}"
-          elif ! git rev-parse -q --verify "refs/tags/${BASE_TAG}-txyh" >/dev/null; then
-            RELEASE_TAG="${BASE_TAG}-txyh"
           else
-            LAST_REV="$(git tag --list "${BASE_TAG}-txyh.*" | sed -E "s/^${BASE_TAG}-txyh\.([0-9]+)$/\1/" | sort -n | tail -n 1 || true)"
-            NEXT_REV="$(( ${LAST_REV:-1} + 1 ))"
-            RELEASE_TAG="${BASE_TAG}-txyh.${NEXT_REV}"
+            LAST_K="$(git tag --list "${BASE_TAG}-*-txyh" | sed -nE "s/^${BASE_TAG//./\\.}-([0-9]+)-txyh$/\1/p" | sort -n | tail -n 1 || true)"
+            NEXT_K="$(( ${LAST_K:-0} + 1 ))"
+            RELEASE_TAG="${BASE_TAG}-${NEXT_K}-txyh"
           fi
 
           echo "BASE_TAG=${BASE_TAG}" >> "${GITHUB_ENV}"
@@ -99,5 +97,5 @@ jobs:
             SHA256SUMS.txt \
             --target "${GITHUB_SHA}" \
             --latest \
-            --title "Mihomo ${RELEASE_TAG} (Windows amd64)" \
+            --title "${RELEASE_TAG}" \
             --notes-file "${NOTES_FILE}"
