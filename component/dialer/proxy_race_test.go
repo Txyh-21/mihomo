@@ -1809,6 +1809,7 @@ func TestProxyRaceTrackProxyConnAllReturnPaths(t *testing.T) {
 				t.Fatalf("ProxyConnHandshakeFailed=%v, want %v", gotFailed, tc.wantCD)
 			}
 
+			pool.Close()
 			primary, backup := pool.SelectCandidateWaves("tcp", tc.host, port, "", []netip.Addr{ip1, ip2}, nil)
 			if tc.wantCD {
 				if len(primary) != 1 || primary[0] != ip2 || len(backup) != 0 {
@@ -1822,3 +1823,40 @@ func TestProxyRaceTrackProxyConnAllReturnPaths(t *testing.T) {
 		})
 	}
 }
+
+func TestProxyRaceLocalClosedDialDoesNotPenalize(t *testing.T) {
+	ip1 := netip.MustParseAddr("198.51.100.191")
+	ip2 := netip.MustParseAddr("198.51.100.192")
+	host := "local-close-dial.race.test"
+	port := "443"
+
+	base := newFakeResolver(map[string][]netip.Addr{
+		host: {ip1, ip2},
+	})
+	cfg := testPoolConfig()
+	cfg.BaseCooldown = 30 * time.Second
+	pool := resolver.NewProxyPoolResolver(base, cfg)
+	defer pool.Close()
+
+	pool.RecordDialSuccess(host, port, "", ip1, 10*time.Millisecond)
+	pool.RecordDialSuccess(host, port, "", ip2, 20*time.Millisecond)
+
+	dialFn := NetDialerFunc(func(ctx context.Context, network, address string) (net.Conn, error) {
+		return nil, &net.OpError{Op: "dial", Net: "tcp", Err: net.ErrClosed}
+	})
+
+	conn, ok, _ := raceIPs(context.Background(), pool, "tcp", host, "", []netip.Addr{ip1}, port, option{netDialer: dialFn}, 0)
+	if ok || conn != nil {
+		if conn != nil {
+			_ = conn.Close()
+		}
+		t.Fatalf("expected dial to fail with net.ErrClosed")
+	}
+
+	pool.Close()
+	primary, backup := pool.SelectCandidateWaves("tcp", host, port, "", []netip.Addr{ip1, ip2}, nil)
+	if len(primary) != 2 || len(backup) != 0 {
+		t.Fatalf("expected local net.ErrClosed dial error not to cool down ip1, got primary=%v backup=%v", primary, backup)
+	}
+}
+

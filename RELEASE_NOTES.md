@@ -1,3 +1,3 @@
-### 本次更新内容（v1.19.36-1-txyh）
+### 本次更新内容（v1.19.36-2-txyh）
 
-- **统一发布命名规范**：Git Tag、Release 标题与内核内置版本号统一调整为 `<上游版本>-<k>-txyh`（如 `v1.19.36-1-txyh` → `v1.19.36-2-txyh`），同上游版本重复发布时自动递增序号 `k`。
+- **修复 ProxyIPPool 本地关连误伤冷却问题**：在握手失败判定（`shouldPenalizeHandshakeError`）与 TCP 竞速拨号失败判定（`shouldPenalizeDialError`）中排除 `net.ErrClosed`（`use of closed network connection`）与 `io.ErrClosedPipe`，避免本地主动关闭连接（含 AnyTLS 建 session、切节点/关闭连接等场景）将正常代理 IP 误记为 `hs_fail=1` 并拉入 30 秒冷却，同时保持对真实远端超时、RST/EOF 及 REALITY 握手失败的冷却保护。

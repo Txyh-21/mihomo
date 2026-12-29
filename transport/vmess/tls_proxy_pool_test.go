@@ -900,3 +900,74 @@ func TestStreamWebsocketConnTLSFailureCoolsDownIP(t *testing.T) {
 		})
 	}
 }
+
+func TestStreamTLSConnLocalCloseDoesNotPenalizePool(t *testing.T) {
+	const host = "local-close.tls-pool.test"
+	const port = "443"
+
+	ipA := netip.MustParseAddr("198.51.100.181")
+	ipB := netip.MustParseAddr("198.51.100.182")
+
+	accepted := make(chan struct{}, 1)
+	releaseServer := make(chan struct{})
+	defer close(releaseServer)
+
+	stalledAddr := startLocalServer(t, func(conn net.Conn) {
+		select {
+		case accepted <- struct{}{}:
+		default:
+		}
+		<-releaseServer
+	})
+
+	base := newFakeBaseResolver(map[string][]netip.Addr{
+		host: {ipA, ipB},
+	})
+	pool := resolver.NewProxyPoolResolver(base, newTestPoolConfig())
+	t.Cleanup(pool.Close)
+
+	netDialer := newRoutingNetDialer(map[netip.Addr]routeTarget{
+		ipA: {addr: stalledAddr, delay: 0},
+		ipB: {addr: stalledAddr, delay: 40 * time.Millisecond},
+	})
+	probeFn := func(ctx context.Context, network string, ip netip.Addr, p string) (net.Conn, error) {
+		return netDialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), p))
+	}
+	dialOpts := []dialer.Option{
+		dialer.WithResolver(pool),
+		dialer.WithNetDialer(netDialer),
+	}
+
+	ctx := context.Background()
+	rawConn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(host, port), dialOpts...)
+	if err != nil {
+		t.Fatalf("dial failed: %v", err)
+	}
+
+	// Simulate local-side connection close during in-flight TLS handshake (while ctx is NOT canceled).
+	go func() {
+		<-accepted
+		time.Sleep(15 * time.Millisecond)
+		_ = rawConn.Close()
+	}()
+
+	_, err = vmess.StreamTLSConn(ctx, rawConn, &vmess.TLSConfig{
+		Host:           host,
+		SkipCertVerify: true,
+	})
+	if err == nil {
+		t.Fatalf("expected StreamTLSConn to fail after local rawConn.Close()")
+	}
+	if !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("expected net.ErrClosed from local close, got: %v", err)
+	}
+	if resolver.ProxyConnHandshakeFailed(rawConn) {
+		t.Fatalf("expected ProxyConnHandshakeFailed(rawConn)=false on local net.ErrClosed")
+	}
+
+	primary, backup := pool.SelectCandidateWaves("tcp", host, port, "", []netip.Addr{ipA, ipB}, probeFn)
+	if !containsAddr(primary, ipA) || len(backup) != 0 {
+		t.Fatalf("expected locally closed IP A to remain healthy in primary wave, got primary=%v backup=%v", primary, backup)
+	}
+}
+

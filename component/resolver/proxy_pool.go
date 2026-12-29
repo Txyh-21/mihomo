@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"sort"
@@ -223,6 +224,19 @@ func ReportProxyHandshakeResult(ctx context.Context, conn net.Conn, err error) {
 	}
 }
 
+// IsLocalClosedError reports whether err indicates that the local side closed
+// the underlying network connection or pipe (e.g. net.ErrClosed / io.ErrClosedPipe),
+// which reflects local teardown/cancellation rather than a remote proxy failure.
+func IsLocalClosedError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, net.ErrClosed) || errors.Is(err, io.ErrClosedPipe) {
+		return true
+	}
+	return strings.Contains(strings.ToLower(err.Error()), "use of closed network connection")
+}
+
 func shouldPenalizeHandshakeError(ctx context.Context, err error) bool {
 	if err == nil {
 		return false
@@ -231,6 +245,9 @@ func shouldPenalizeHandshakeError(ctx context.Context, err error) bool {
 		return false
 	}
 	if ctx != nil && errors.Is(ctx.Err(), context.Canceled) {
+		return false
+	}
+	if IsLocalClosedError(err) {
 		return false
 	}
 	return true

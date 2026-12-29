@@ -178,6 +178,19 @@ type raceResult struct {
 	dialedAt time.Time
 }
 
+func shouldPenalizeDialError(ctx context.Context, err error) bool {
+	if err == nil {
+		return false
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || resolver.IsLocalClosedError(err) {
+		return false
+	}
+	return true
+}
+
 func raceIPs(
 	ctx context.Context,
 	pool *resolver.ProxyPoolResolver,
@@ -202,7 +215,7 @@ func raceIPs(
 		if conn != nil {
 			_ = conn.Close()
 		}
-		if ctx.Err() == nil && !errors.Is(err, context.Canceled) {
+		if shouldPenalizeDialError(ctx, err) {
 			pool.RecordDialFailure(host, port, scope, ip)
 		}
 		return nil, false, []error{err}
@@ -256,7 +269,7 @@ func raceIPs(
 				if res.conn != nil {
 					_ = res.conn.Close()
 				}
-				if ctx.Err() == nil && !errors.Is(res.err, context.Canceled) {
+				if shouldPenalizeDialError(ctx, res.err) {
 					pool.RecordDialFailure(host, port, scope, res.ip)
 				}
 				errs = append(errs, res.err)
@@ -295,7 +308,7 @@ func raceIPs(
 			if res.conn != nil {
 				_ = res.conn.Close()
 			}
-			if ctx.Err() == nil && !errors.Is(res.err, context.Canceled) {
+			if shouldPenalizeDialError(ctx, res.err) {
 				pool.RecordDialFailure(host, port, scope, res.ip)
 			}
 			errs = append(errs, res.err)

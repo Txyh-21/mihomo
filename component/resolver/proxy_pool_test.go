@@ -405,6 +405,9 @@ func TestActiveTCPProbeWithRealLocalTCPListener(t *testing.T) {
 	_ = pool.SelectCandidates("tcp", "local-listener.example.com", port, "", []netip.Addr{loopback}, nil)
 	pool.waitBackground()
 
+	require.Eventually(t, func() bool {
+		return accepted.Load() == 3
+	}, time.Second, 5*time.Millisecond, "expected 3 real TCP handshake probes to be accepted on cold start")
 	require.Equal(t, int32(3), accepted.Load(), "expected exactly 3 real TCP handshake probes on cold start (no redundant double probe)")
 	cands := pool.SelectCandidates("tcp", "local-listener.example.com", port, "", nil, nil)
 	require.Equal(t, []netip.Addr{loopback}, cands)
@@ -1499,8 +1502,9 @@ func TestTrackProxyConnAndReportProxyHandshakeResult(t *testing.T) {
 	require.Equal(t, []netip.Addr{ip2}, wlanPrimary, "WLAN scope should exclude failed ip1")
 	require.Equal(t, []netip.Addr{ip1, ip2}, ethPrimary, "Ethernet scope must remain unaffected")
 
-	// Error classification: context.Canceled (direct, wrapped, or via ctx.Err()) must NOT penalize.
-	canceledCases := []struct {
+	// Error classification: context.Canceled and local-closed errors (net.ErrClosed /
+	// io.ErrClosedPipe / "use of closed network connection") must NOT penalize.
+	nonPenalizedCases := []struct {
 		name string
 		ctx  func() context.Context
 		err  error
@@ -1524,8 +1528,41 @@ func TestTrackProxyConnAndReportProxyHandshakeResult(t *testing.T) {
 			},
 			err: net.ErrClosed,
 		},
+		{
+			name: "active ctx with net.ErrClosed",
+			ctx:  context.Background,
+			err:  net.ErrClosed,
+		},
+		{
+			name: "wrapped net.OpError use of closed network connection",
+			ctx:  context.Background,
+			err: &net.OpError{
+				Op:  "read",
+				Net: "tcp",
+				Err: net.ErrClosed,
+			},
+		},
+		{
+			name: "stringified use of closed network connection",
+			ctx:  context.Background,
+			err:  errors.New("read tcp 127.0.0.1:54321->203.0.113.10:443: use of closed network connection"),
+		},
+		{
+			name: "io.ErrClosedPipe",
+			ctx:  context.Background,
+			err:  io.ErrClosedPipe,
+		},
+		{
+			name: "deadline exceeded ctx with local net.ErrClosed",
+			ctx: func() context.Context {
+				c, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+				defer cancel()
+				return c
+			},
+			err: net.ErrClosed,
+		},
 	}
-	for _, tc := range canceledCases {
+	for _, tc := range nonPenalizedCases {
 		t.Run(tc.name, func(t *testing.T) {
 			c := TrackProxyConn(&dummyConn{}, pool, "cancel.example.com", "443", tc.name, ip1, time.Now())
 			pool.RecordDialSuccess("cancel.example.com", "443", tc.name, ip2, 10*time.Millisecond)
@@ -1535,7 +1572,7 @@ func TestTrackProxyConnAndReportProxyHandshakeResult(t *testing.T) {
 			pool.mu.RLock()
 			h := pool.domains["cancel.example.com"].targets[targetKey{port: "443", scope: tc.name}].health[ip1]
 			pool.mu.RUnlock()
-			require.Nil(t, h, "canceled handshake must not record failure")
+			require.Nil(t, h, "canceled or locally closed handshake must not record failure")
 		})
 	}
 
@@ -1557,7 +1594,7 @@ func TestTrackProxyConnAndReportProxyHandshakeResult(t *testing.T) {
 				defer cancel()
 				return c
 			},
-			err: net.ErrClosed,
+			err: context.DeadlineExceeded,
 		},
 		{
 			name: "net.Error timeout",
