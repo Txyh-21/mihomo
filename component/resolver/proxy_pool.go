@@ -24,9 +24,11 @@ const (
 	proxyPoolResampleInterval   = 2 * time.Minute
 	proxyPoolReprobeInterval    = 2 * time.Minute
 	proxyPoolMinPoolRetryDelay  = 30 * time.Second
-	proxyPoolLossPenalty        = 500 * time.Millisecond
-	proxyPoolMaxProbeConcurrent = 8
-	proxyPoolMaxTargetsPerHost  = 32
+	proxyPoolLossPenalty               = 500 * time.Millisecond
+	proxyPoolMaxProbeConcurrent        = 8
+	proxyPoolMaxGlobalSampleConcurrent = 4
+	proxyPoolMaxGlobalProbeConcurrent  = 12
+	proxyPoolMaxTargetsPerHost         = 32
 )
 
 // UncachedResolver is an optional interface implemented by resolvers capable of
@@ -330,6 +332,9 @@ type ProxyPoolResolver struct {
 	domains    map[string]*domainPool
 	proxyHosts map[string]struct{}
 
+	sampleSem chan struct{}
+	probeSem  chan struct{}
+
 	wg sync.WaitGroup
 }
 
@@ -346,7 +351,113 @@ func NewProxyPoolResolver(base Resolver, cfg ProxyIPPoolConfig) *ProxyPoolResolv
 		cancel:     cancel,
 		domains:    make(map[string]*domainPool),
 		proxyHosts: make(map[string]struct{}),
+		sampleSem:  make(chan struct{}, proxyPoolMaxGlobalSampleConcurrent),
+		probeSem:   make(chan struct{}, proxyPoolMaxGlobalProbeConcurrent),
 	}
+}
+
+// PatchFrom carries over warm, non-expired domain IP pools and healthy RTT measurements
+// from a retiring ProxyPoolResolver across config hot reloads (similar to ResolverEnhancer.PatchFrom).
+// Transient dial/handshake failure counters and cooldowns are reset, and proxyHosts are NOT copied
+// so removed proxies do not linger.
+func (p *ProxyPoolResolver) PatchFrom(old *ProxyPoolResolver) {
+	if p == nil || old == nil || p == old || !p.cfg.Enable {
+		return
+	}
+
+	now := time.Now()
+	maxPool := p.cfg.MaxPoolSize
+	ttl := p.cfg.IPTTL
+
+	// Snapshot under old.mu.RLock() first, then install under p.mu.Lock() to avoid nested locks.
+	copied := make(map[string]*domainPool)
+	old.mu.RLock()
+	for domain, oldDP := range old.domains {
+		if oldDP == nil || len(oldDP.ips) == 0 {
+			continue
+		}
+		validEntries := make([]*ipEntry, 0, len(oldDP.ips))
+		for ip, entry := range oldDP.ips {
+			if entry == nil || !isUsablePoolIP(ip) {
+				continue
+			}
+			if ttl > 0 && now.Sub(entry.lastSeen) >= ttl {
+				continue
+			}
+			cp := *entry
+			cp.addr = ip.Unmap()
+			validEntries = append(validEntries, &cp)
+		}
+		if len(validEntries) == 0 {
+			continue
+		}
+		if maxPool > 0 && len(validEntries) > maxPool {
+			sort.Slice(validEntries, func(i, j int) bool {
+				return validEntries[i].lastSeen.After(validEntries[j].lastSeen)
+			})
+			validEntries = validEntries[:maxPool]
+		}
+
+		newDP := &domainPool{
+			domain:     domain,
+			ips:        make(map[netip.Addr]*ipEntry, len(validEntries)),
+			targets:    make(map[targetKey]*targetState, len(oldDP.targets)),
+			sampled:    oldDP.sampled,
+			lastSample: oldDP.lastSample,
+		}
+		for _, entry := range validEntries {
+			newDP.ips[entry.addr] = entry
+		}
+
+		for tKey, oldTS := range oldDP.targets {
+			if oldTS == nil {
+				continue
+			}
+			newTS := &targetState{
+				key:       tKey,
+				health:    make(map[netip.Addr]*ipHealth, len(oldTS.health)),
+				lastProbe: oldTS.lastProbe,
+			}
+			for ip, oldH := range oldTS.health {
+				ip = ip.Unmap()
+				if oldH == nil {
+					continue
+				}
+				if _, ok := newDP.ips[ip]; !ok {
+					continue
+				}
+				// Preserve positive RTT/probe history while clearing transient cooldowns on reload.
+				if !oldH.probed && oldH.ewmaRTT <= 0 && oldH.successCount == 0 {
+					continue
+				}
+				newTS.health[ip] = &ipHealth{
+					ewmaRTT:      oldH.ewmaRTT,
+					lastProbe:    oldH.lastProbe,
+					probed:       oldH.probed,
+					successCount: oldH.successCount,
+					lastSuccess:  oldH.lastSuccess,
+					lastLossRate: oldH.lastLossRate,
+				}
+			}
+			newDP.targets[tKey] = newTS
+		}
+		copied[domain] = newDP
+	}
+	old.mu.RUnlock()
+
+	if len(copied) == 0 {
+		return
+	}
+
+	p.mu.Lock()
+	if !p.closed {
+		for domain, dp := range copied {
+			if _, exists := p.domains[domain]; !exists {
+				p.domains[domain] = dp
+			}
+		}
+	}
+	p.mu.Unlock()
 }
 
 // Close cancels the lifecycle context so all background sampling and probing goroutines
@@ -1055,9 +1166,19 @@ func (p *ProxyPoolResolver) sampleDomain(dp *domainPool) {
 			return
 		}
 
+		if p.sampleSem != nil {
+			select {
+			case p.sampleSem <- struct{}{}:
+			case <-p.ctx.Done():
+				return
+			}
+		}
 		qCtx, cancel := context.WithTimeout(p.ctx, DefaultDNSTimeout)
 		ips, err := p.lookupUncached(qCtx, dp.domain)
 		cancel()
+		if p.sampleSem != nil {
+			<-p.sampleSem
+		}
 
 		if p.ctx.Err() != nil {
 			return
@@ -1304,6 +1425,15 @@ func (p *ProxyPoolResolver) probeIP(ip netip.Addr, port string, dialFn ProxyProb
 			if p.ctx.Err() != nil {
 				outcomes[idx].err = p.ctx.Err()
 				return
+			}
+			if p.probeSem != nil {
+				select {
+				case p.probeSem <- struct{}{}:
+				case <-p.ctx.Done():
+					outcomes[idx].err = p.ctx.Err()
+					return
+				}
+				defer func() { <-p.probeSem }()
 			}
 			aCtx, cancel := context.WithTimeout(p.ctx, p.cfg.ProbeTimeout)
 			defer cancel()

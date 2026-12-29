@@ -132,7 +132,12 @@ func ApplyConfig(cfg *config.Config, force bool) {
 	releaseResolver(oldResolver)
 	geodata.ReleaseGeoCache()
 	oldResolver = nil
-	resolver.ResetConnection()
+	// DefaultResolver and ProxyServerHostResolver were just freshly constructed
+	// in updateDNS above; only reset SystemResolver synchronously so we never
+	// race an async ResetConnection against the new DoH clients' first queries.
+	if resolver.SystemResolver != nil {
+		resolver.SystemResolver.ResetConnection()
+	}
 
 	tunnel.OnInnerLoading()
 
@@ -324,7 +329,10 @@ func registerProxyHosts(proxies map[string]C.Proxy, providers map[string]P.Proxy
 }
 
 func updateDNS(c *config.DNS, generalIPv6 bool, proxyPoolCfg resolver.ProxyIPPoolConfig) resolver.Resolver {
-	closeProxyPoolResolver()
+	oldPool, _ := resolver.ProxyServerHostResolver.(*resolver.ProxyPoolResolver)
+	if oldPool != nil {
+		oldPool.Close()
+	}
 	oldResolver := resolver.DefaultResolver
 
 	if !c.Enable {
@@ -332,7 +340,9 @@ func updateDNS(c *config.DNS, generalIPv6 bool, proxyPoolCfg resolver.ProxyIPPoo
 		resolver.DefaultHostMapper = nil
 		resolver.DefaultService = nil
 		if proxyPoolCfg.Enable {
-			resolver.ProxyServerHostResolver = resolver.NewProxyPoolResolver(resolver.SystemResolver, proxyPoolCfg)
+			newPool := resolver.NewProxyPoolResolver(resolver.SystemResolver, proxyPoolCfg)
+			newPool.PatchFrom(oldPool)
+			resolver.ProxyServerHostResolver = newPool
 		} else {
 			resolver.ProxyServerHostResolver = nil
 		}
@@ -389,7 +399,9 @@ func updateDNS(c *config.DNS, generalIPv6 bool, proxyPoolCfg resolver.ProxyIPPoo
 		proxyBase = r.Resolver
 	}
 	if proxyPoolCfg.Enable {
-		resolver.ProxyServerHostResolver = resolver.NewProxyPoolResolver(proxyBase, proxyPoolCfg)
+		newPool := resolver.NewProxyPoolResolver(proxyBase, proxyPoolCfg)
+		newPool.PatchFrom(oldPool)
+		resolver.ProxyServerHostResolver = newPool
 	} else {
 		resolver.ProxyServerHostResolver = proxyBase
 	}

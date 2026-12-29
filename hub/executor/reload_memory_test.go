@@ -2,9 +2,11 @@ package executor
 
 import (
 	"fmt"
+	"net/netip"
 	"runtime"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/metacubex/mihomo/component/resolver"
 	"github.com/metacubex/mihomo/component/sniffer"
@@ -129,6 +131,10 @@ func TestApplyConfigClosesOldPoolAndProvidersBeforeInstallingNewPool(t *testing.
 	if !ok || oldPool == nil {
 		t.Fatalf("expected initial ProxyPoolResolver to be installed")
 	}
+	warmIP1 := netip.MustParseAddr("198.51.100.201")
+	warmIP2 := netip.MustParseAddr("198.51.100.202")
+	oldPool.RecordDialSuccess("carry.example.com", "443", "", warmIP1, 10*time.Millisecond)
+	oldPool.RecordDialSuccess("carry.example.com", "443", "", warmIP2, 30*time.Millisecond)
 
 	var closeCalled atomic.Bool
 	var oldPoolWasClosed atomic.Bool
@@ -165,6 +171,11 @@ func TestApplyConfigClosesOldPoolAndProvidersBeforeInstallingNewPool(t *testing.
 	}
 	if newPool.Closed() {
 		t.Fatalf("expected new ProxyPoolResolver to be active")
+	}
+	newPool.Close()
+	primary, _ := newPool.SelectCandidateWaves("tcp", "carry.example.com", "443", "", nil, nil)
+	if len(primary) != 2 || primary[0] != warmIP1 || primary[1] != warmIP2 {
+		t.Fatalf("expected warm IPs [%s, %s] to be carried over across reload, got %v", warmIP1, warmIP2, primary)
 	}
 }
 

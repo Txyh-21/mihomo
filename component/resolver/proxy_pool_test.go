@@ -1710,3 +1710,126 @@ func TestClosedProxyPoolIgnoresReloadInterruptedFailures(t *testing.T) {
 	pool.mu.RUnlock()
 }
 
+func TestProxyPoolPatchFromCarriesWarmStateAndResetsCooldowns(t *testing.T) {
+	ip1 := netip.MustParseAddr("10.98.0.1")
+	ip2 := netip.MustParseAddr("10.98.0.2")
+	ipExpired := netip.MustParseAddr("10.98.0.3")
+
+	cfg := DefaultProxyIPPoolConfig()
+	cfg.SampleCount = 1
+	cfg.IPTTL = 10 * time.Minute
+	cfg.BaseCooldown = 30 * time.Second
+
+	oldPool := NewProxyPoolResolver(nil, cfg)
+	oldPool.RegisterProxyHosts([]string{"warm.example.com"})
+	oldPool.RecordDialSuccess("warm.example.com", "443", "", ip1, 15*time.Millisecond)
+	oldPool.RecordDialSuccess("warm.example.com", "443", "", ip2, 45*time.Millisecond)
+	oldPool.RecordHandshakeFailure("warm.example.com", "443", "", ip2, time.Now(), io.EOF)
+
+	// Mark domain as sampled & probed, and add an expired IP entry.
+	oldPool.mu.Lock()
+	dp := oldPool.domains["warm.example.com"]
+	dp.sampled = true
+	dp.lastSample = time.Now()
+	dp.ips[ipExpired] = &ipEntry{
+		addr:      ipExpired,
+		firstSeen: time.Now().Add(-20 * time.Minute),
+		lastSeen:  time.Now().Add(-15 * time.Minute),
+	}
+	dp.targets[targetKey{port: "443"}].lastProbe = time.Now()
+	oldPool.mu.Unlock()
+
+	oldPool.Close()
+
+	newPool := NewProxyPoolResolver(nil, cfg)
+	defer newPool.Close()
+	newPool.PatchFrom(oldPool)
+
+	// proxyHosts must NOT be copied from old pool.
+	require.False(t, newPool.IsProxyHost("warm.example.com"))
+
+	// Warm non-expired IPs and RTT ordering must be preserved, expired IP dropped, cooldowns cleared.
+	primary, backup := newPool.SelectCandidateWaves("tcp", "warm.example.com", "443", "", nil, nil)
+	require.Equal(t, []netip.Addr{ip1, ip2}, primary)
+	require.Empty(t, backup)
+
+	newPool.mu.RLock()
+	newDP := newPool.domains["warm.example.com"]
+	require.NotNil(t, newDP)
+	require.True(t, newDP.sampled)
+	require.NotContains(t, newDP.ips, ipExpired)
+	h2 := newDP.targets[targetKey{port: "443"}].health[ip2]
+	require.NotNil(t, h2)
+	require.Equal(t, 0, h2.handshakeFailCount, "PatchFrom must reset transient handshake cooldowns")
+	require.True(t, h2.handshakeCooldownUntil.IsZero())
+	newPool.mu.RUnlock()
+}
+
+type concurrencyCountingResolver struct {
+	fakeUncachedResolver
+	active atomic.Int32
+	peak   atomic.Int32
+}
+
+func (r *concurrencyCountingResolver) LookupIPUncached(ctx context.Context, host string) ([]netip.Addr, error) {
+	cur := r.active.Add(1)
+	for {
+		prev := r.peak.Load()
+		if cur <= prev || r.peak.CompareAndSwap(prev, cur) {
+			break
+		}
+	}
+	defer r.active.Add(-1)
+	time.Sleep(15 * time.Millisecond)
+	return []netip.Addr{netip.MustParseAddr("10.99.0.1"), netip.MustParseAddr("10.99.0.2")}, nil
+}
+
+func (r *concurrencyCountingResolver) LookupIPv4Uncached(ctx context.Context, host string) ([]netip.Addr, error) {
+	return r.LookupIPUncached(ctx, host)
+}
+
+func TestProxyPoolGlobalConcurrencyCaps(t *testing.T) {
+	base := &concurrencyCountingResolver{}
+	cfg := DefaultProxyIPPoolConfig()
+	cfg.SampleCount = 1
+	cfg.SampleInterval = time.Millisecond
+	cfg.ProbeAttempts = 3
+	cfg.ProbeTimeout = time.Second
+
+	pool := NewProxyPoolResolver(base, cfg)
+	defer func() {
+		pool.Close()
+		pool.waitBackground()
+	}()
+
+	var probeActive, probePeak atomic.Int32
+	probeFn := func(ctx context.Context, network string, ip netip.Addr, port string) (net.Conn, error) {
+		cur := probeActive.Add(1)
+		for {
+			prev := probePeak.Load()
+			if cur <= prev || probePeak.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		defer probeActive.Add(-1)
+		time.Sleep(15 * time.Millisecond)
+		return &dummyConn{}, nil
+	}
+
+	// Trigger 16 distinct domains concurrently.
+	for i := 0; i < 16; i++ {
+		host := fmt.Sprintf("burst-%d.example.com", i)
+		_ = pool.SelectCandidates("tcp", host, "443", "", []netip.Addr{
+			netip.MustParseAddr(fmt.Sprintf("10.99.%d.1", i)),
+			netip.MustParseAddr(fmt.Sprintf("10.99.%d.2", i)),
+		}, probeFn)
+	}
+	pool.waitBackground()
+
+	require.LessOrEqual(t, int(base.peak.Load()), proxyPoolMaxGlobalSampleConcurrent, "global uncached DNS sampling concurrency must be capped")
+	require.LessOrEqual(t, int(probePeak.Load()), proxyPoolMaxGlobalProbeConcurrent, "global active TCP probe concurrency must be capped")
+	require.Greater(t, int(base.peak.Load()), 0)
+	require.Greater(t, int(probePeak.Load()), 0)
+}
+
+
