@@ -103,3 +103,68 @@ func TestApplyConfigReleasesOldRuleProvidersResolverAndHeap(t *testing.T) {
 		t.Fatalf("expected HeapAlloc after switching to tiny profile (%d) to drop below large profile baseline (%d)", after.HeapAlloc, baseline.HeapAlloc)
 	}
 }
+
+type reloadOrderRuleProvider struct {
+	P.RuleProvider
+	onClose func()
+}
+
+func (r *reloadOrderRuleProvider) Close() error {
+	if r.onClose != nil {
+		r.onClose()
+	}
+	return nil
+}
+
+func TestApplyConfigClosesOldPoolAndProvidersBeforeInstallingNewPool(t *testing.T) {
+	t.Cleanup(func() {
+		ApplyConfig(makeLargeInlineConfig("cleanup-order", 1), false)
+	})
+
+	cfg1 := makeLargeInlineConfig("order-first", 1)
+	cfg1.ProxyIPPool = resolver.DefaultProxyIPPoolConfig()
+	ApplyConfig(cfg1, false)
+
+	oldPool, ok := resolver.ProxyServerHostResolver.(*resolver.ProxyPoolResolver)
+	if !ok || oldPool == nil {
+		t.Fatalf("expected initial ProxyPoolResolver to be installed")
+	}
+
+	var closeCalled atomic.Bool
+	var oldPoolWasClosed atomic.Bool
+	var resolverStillOldPool atomic.Bool
+	baseRP := cfg1.RuleProviders["order-first-rules"]
+	cfg1.RuleProviders["order-first-rules"] = &reloadOrderRuleProvider{
+		RuleProvider: baseRP,
+		onClose: func() {
+			closeCalled.Store(true)
+			oldPoolWasClosed.Store(oldPool.Closed())
+			resolverStillOldPool.Store(resolver.ProxyServerHostResolver == oldPool)
+		},
+	}
+	// Install wrapped provider as the active rule provider before triggering reload.
+	tunnel.UpdateRules(nil, nil, cfg1.RuleProviders)
+
+	cfg2 := makeLargeInlineConfig("order-second", 1)
+	cfg2.ProxyIPPool = resolver.DefaultProxyIPPoolConfig()
+	ApplyConfig(cfg2, false)
+
+	if !closeCalled.Load() {
+		t.Fatalf("expected retired provider Close() to be called during ApplyConfig")
+	}
+	if !oldPoolWasClosed.Load() {
+		t.Fatalf("expected old ProxyPoolResolver to already be closed when retired providers close")
+	}
+	if !resolverStillOldPool.Load() {
+		t.Fatalf("expected retired providers to close BEFORE new ProxyPoolResolver replaces ProxyServerHostResolver")
+	}
+
+	newPool, ok := resolver.ProxyServerHostResolver.(*resolver.ProxyPoolResolver)
+	if !ok || newPool == nil || newPool == oldPool {
+		t.Fatalf("expected a new ProxyPoolResolver to be installed after ApplyConfig")
+	}
+	if newPool.Closed() {
+		t.Fatalf("expected new ProxyPoolResolver to be active")
+	}
+}
+

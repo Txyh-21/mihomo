@@ -1,3 +1,6 @@
-### 本次更新内容（v1.19.36-2-txyh）
+### 本次更新内容（v1.19.36-3-txyh）
 
-- **修复 ProxyIPPool 本地关连误伤冷却问题**：在握手失败判定（`shouldPenalizeHandshakeError`）与 TCP 竞速拨号失败判定（`shouldPenalizeDialError`）中排除 `net.ErrClosed`（`use of closed network connection`）与 `io.ErrClosedPipe`，避免本地主动关闭连接（含 AnyTLS 建 session、切节点/关闭连接等场景）将正常代理 IP 误记为 `hs_fail=1` 并拉入 30 秒冷却，同时保持对真实远端超时、RST/EOF 及 REALITY 握手失败的冷却保护。
+- **修复订阅更新热重载导致测速连接批量误冷却**：
+  - `ApplyConfig` 热重载时改为先关闭旧 `ProxyPoolResolver` 与旧 `providers`（立即取消旧健康检查/测速），再创建并安装新的 DNS 与 `ProxyPoolResolver`，避免旧测速任务在重载窗口内继续拨号污染新 IP 池。
+  - 为 `ProxyPoolResolver` 增加 `Closed()` 防护，`ReportProxyHandshakeResult` 及所有 `Record*` 回调在池关闭后直接忽略，不再将重载中断的在途连接计为 `hs_fail` / 冷却或触发冗余重试。
+  - 将 `resolver.ResetConnection()` 提前至 `loadProvider` 启动新一轮健康检查之前，避免刚启动的新测速被 DNS 连接重置打断。

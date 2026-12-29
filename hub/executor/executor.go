@@ -104,6 +104,16 @@ func ApplyConfig(cfg *config.Config, force bool) {
 	updateUsers(cfg.Users)
 	_, oldProviders := updateProxies(cfg.Proxies, cfg.Providers)
 	_, _, oldRuleProviders := updateRules(cfg.Rules, cfg.SubRules, cfg.RuleProviders)
+	// Close the retiring ProxyPoolResolver and retired providers BEFORE installing
+	// the new DNS/ProxyPoolResolver so canceled old health checks cannot dial into
+	// or pollute the new pool, and in-flight pre-reload connections do not record
+	// false cooldowns on the retired pool.
+	closeProxyPoolResolver()
+	closeProviders(oldProviders, cfg.Providers)
+	closeProviders(oldRuleProviders, cfg.RuleProviders)
+	oldProviders = nil
+	oldRuleProviders = nil
+
 	updateSniffer(cfg.Sniffer)
 	updateHosts(cfg.Hosts)
 	updateGeneral(cfg.General, true)
@@ -116,15 +126,13 @@ func ApplyConfig(cfg *config.Config, force bool) {
 	updateTunnels(cfg.Tunnels)
 
 	// All global references (tunnel, sniffer, DNS) now point to the new config.
-	// Release retired providers, old DNS caches/transports, and geodata staging caches
-	// before loading new providers to avoid peak memory doubling and duplicate watchers.
-	closeProviders(oldProviders, cfg.Providers)
-	closeProviders(oldRuleProviders, cfg.RuleProviders)
+	// Release old DNS caches/transports and geodata staging caches before loading
+	// new providers to avoid peak memory doubling, and reset resolver connections
+	// after interface/TUN updates BEFORE loadProvider starts new health checks.
 	releaseResolver(oldResolver)
 	geodata.ReleaseGeoCache()
-	oldProviders = nil
-	oldRuleProviders = nil
 	oldResolver = nil
+	resolver.ResetConnection()
 
 	tunnel.OnInnerLoading()
 
@@ -135,8 +143,6 @@ func ApplyConfig(cfg *config.Config, force bool) {
 	loadProvider(cfg.RuleProviders)
 	tunnel.OnRunning()
 	updateUpdater(cfg)
-
-	resolver.ResetConnection()
 
 	// Two-phase GC + OS page release: first GC queues finalizers on idle retired objects
 	// (e.g. autoCloseProxyAdapter and DNS transports); Gosched lets them run; FreeOSMemory

@@ -208,7 +208,7 @@ func ReportProxyHandshakeResult(ctx context.Context, conn net.Conn, err error) {
 		return
 	}
 	pc, ok := N.FindUpstream[*proxyPoolConn](conn, nil)
-	if !ok || pc == nil || pc.pool == nil {
+	if !ok || pc == nil || pc.pool == nil || pc.pool.Closed() {
 		return
 	}
 	if !pc.reported.CompareAndSwap(false, true) {
@@ -363,6 +363,11 @@ func (p *ProxyPoolResolver) Close() {
 	p.closed = true
 	p.cancel()
 	p.mu.Unlock()
+}
+
+// Closed reports whether Close has been called on this ProxyPoolResolver.
+func (p *ProxyPoolResolver) Closed() bool {
+	return p == nil || p.ctx.Err() != nil
 }
 
 // waitBackground waits for all background goroutines to finish (used in tests).
@@ -706,7 +711,7 @@ func (p *ProxyPoolResolver) SelectCandidateWaves(network, host, port, scope stri
 // RecordDialSuccess records a successful TCP dial to (host, port, scope, ip),
 // resetting TCP failure/cooldown state and updating EWMA RTT without altering handshake health.
 func (p *ProxyPoolResolver) RecordDialSuccess(host, port, scope string, ip netip.Addr, rtt time.Duration) {
-	if p == nil || !p.cfg.Enable {
+	if p == nil || !p.cfg.Enable || p.Closed() {
 		return
 	}
 	if _, isIP := parseLiteralIP(host); isIP {
@@ -728,6 +733,10 @@ func (p *ProxyPoolResolver) RecordDialSuccess(host, port, scope string, ip netip
 	}
 
 	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return
+	}
 	dp := p.getOrCreateDomainLocked(domain)
 	if !inStatic {
 		p.mergeIPsLocked(dp, []netip.Addr{ip}, now)
@@ -747,7 +756,7 @@ func (p *ProxyPoolResolver) RecordDialSuccess(host, port, scope string, ip netip
 // RecordDialFailure records a failed TCP dial to (host, port, scope, ip),
 // applying exponential-backoff cooldown and triggering background refresh if no healthy IPs remain.
 func (p *ProxyPoolResolver) RecordDialFailure(host, port, scope string, ip netip.Addr) {
-	if p == nil || !p.cfg.Enable {
+	if p == nil || !p.cfg.Enable || p.Closed() {
 		return
 	}
 	if _, isIP := parseLiteralIP(host); isIP {
@@ -766,6 +775,10 @@ func (p *ProxyPoolResolver) RecordDialFailure(host, port, scope string, ip netip
 	now := time.Now()
 
 	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return
+	}
 	dp := p.getOrCreateDomainLocked(domain)
 	ts := dp.getOrCreateTarget(port, scope, nil)
 	h := ts.getOrCreateHealth(ip)
@@ -788,7 +801,7 @@ func (p *ProxyPoolResolver) RecordDialFailure(host, port, scope string, ip netip
 // RecordHandshakeSuccess records a successful wire-level TLS/REALITY handshake to
 // (host, port, scope, ip), clearing any handshake failure/cooldown penalty.
 func (p *ProxyPoolResolver) RecordHandshakeSuccess(host, port, scope string, ip netip.Addr) {
-	if p == nil || !p.cfg.Enable {
+	if p == nil || !p.cfg.Enable || p.Closed() {
 		return
 	}
 	if _, isIP := parseLiteralIP(host); isIP {
@@ -807,6 +820,10 @@ func (p *ProxyPoolResolver) RecordHandshakeSuccess(host, port, scope string, ip 
 	now := time.Now()
 
 	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return
+	}
 	dp := p.getOrCreateDomainLocked(domain)
 	if !inStatic {
 		p.mergeIPsLocked(dp, []netip.Addr{ip}, now)
@@ -826,7 +843,7 @@ func (p *ProxyPoolResolver) RecordHandshakeSuccess(host, port, scope string, ip 
 // handshake failure, applying exponential-backoff handshake cooldown, and triggering
 // background refresh if no healthy IPs remain.
 func (p *ProxyPoolResolver) RecordHandshakeFailure(host, port, scope string, ip netip.Addr, dialedAt time.Time, err error) {
-	if p == nil || !p.cfg.Enable {
+	if p == nil || !p.cfg.Enable || p.Closed() {
 		return
 	}
 	if _, isIP := parseLiteralIP(host); isIP {
@@ -845,6 +862,10 @@ func (p *ProxyPoolResolver) RecordHandshakeFailure(host, port, scope string, ip 
 	now := time.Now()
 
 	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return
+	}
 	dp := p.getOrCreateDomainLocked(domain)
 	ts := dp.getOrCreateTarget(port, scope, nil)
 	h := ts.getOrCreateHealth(ip)

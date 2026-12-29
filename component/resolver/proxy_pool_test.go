@@ -1677,3 +1677,36 @@ func TestTrackProxyConnAndReportProxyHandshakeResult(t *testing.T) {
 	require.Equal(t, 1, ch.handshakeFailCount)
 	pool.mu.RUnlock()
 }
+
+func TestClosedProxyPoolIgnoresReloadInterruptedFailures(t *testing.T) {
+	ip1 := netip.MustParseAddr("10.97.0.1")
+	ip2 := netip.MustParseAddr("10.97.0.2")
+
+	cfg := DefaultProxyIPPoolConfig()
+	cfg.SampleCount = 1
+	cfg.BaseCooldown = 30 * time.Second
+	pool := NewProxyPoolResolver(nil, cfg)
+
+	pool.RecordDialSuccess("reload.example.com", "443", "", ip1, 10*time.Millisecond)
+	pool.RecordDialSuccess("reload.example.com", "443", "", ip2, 20*time.Millisecond)
+	inFlightConn := TrackProxyConn(&dummyConn{}, pool, "reload.example.com", "443", "", ip1, time.Now())
+
+	// Simulate ApplyConfig retiring the pool while connections/URLTests are in flight.
+	pool.Close()
+	require.True(t, pool.Closed())
+
+	ReportProxyHandshakeResult(context.Background(), inFlightConn, io.EOF)
+	require.False(t, ProxyConnHandshakeFailed(inFlightConn))
+	pool.RecordHandshakeFailure("reload.example.com", "443", "", ip1, time.Now(), errors.New("wsarecv: An established connection was aborted"))
+	pool.RecordDialFailure("reload.example.com", "443", "", ip1)
+
+	pool.mu.RLock()
+	h := pool.domains["reload.example.com"].targets[targetKey{port: "443"}].health[ip1]
+	require.NotNil(t, h)
+	require.Equal(t, 0, h.handshakeFailCount, "closed pool must not record handshake failures")
+	require.True(t, h.handshakeCooldownUntil.IsZero())
+	require.Equal(t, 0, h.failCount, "closed pool must not record dial failures")
+	require.True(t, h.cooldownUntil.IsZero())
+	pool.mu.RUnlock()
+}
+
