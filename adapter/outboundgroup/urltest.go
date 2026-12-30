@@ -195,9 +195,15 @@ func (u *URLTest) URLTest(ctx context.Context, url string, expectedStatus utils.
 	return u.GroupBase.URLTest(ctx, u.testUrl, expectedStatus)
 }
 
+const defaultURLTestTolerance uint16 = 150
+
 func NewURLTest(option GroupCommonOption, urlTestOption URLTestOption, emptyFallback C.Proxy, providers []P.ProxyProvider) (*URLTest, error) {
 	if emptyFallback == nil {
 		return nil, errors.New("empty fallback proxy not exist")
+	}
+	tolerance := urlTestOption.Tolerance
+	if tolerance == 0 {
+		tolerance = defaultURLTestTolerance
 	}
 	urlTest := &URLTest{
 		GroupBase: NewGroupBase(GroupBaseOption{
@@ -217,7 +223,7 @@ func NewURLTest(option GroupCommonOption, urlTestOption URLTestOption, emptyFall
 		disableUDP:     option.DisableUDP,
 		testUrl:        option.URL,
 		expectedStatus: option.ExpectedStatus,
-		tolerance:      urlTestOption.Tolerance,
+		tolerance:      tolerance,
 	}
 
 	return urlTest, nil

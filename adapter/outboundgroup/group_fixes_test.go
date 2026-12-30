@@ -1,10 +1,13 @@
 package outboundgroup
 
 import (
+	"context"
 	"errors"
+	"net"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/metacubex/mihomo/adapter/provider"
 	C "github.com/metacubex/mihomo/constant"
@@ -114,4 +117,93 @@ func TestOutboundGroupSelectedAndFailedTimesRaceFree(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+func TestURLTestDefaultTolerance(t *testing.T) {
+	p0 := newDelayStubProxy("node-0", true, 200)
+	p1 := newDelayStubProxy("node-1", true, 210)
+	hc := provider.NewHealthCheck([]C.Proxy{p0, p1}, "", 0, 0, false, nil)
+	cp, err := provider.NewCompatibleProvider("compat", []C.Proxy{p0, p1}, hc)
+	if err != nil {
+		t.Fatalf("NewCompatibleProvider failed: %v", err)
+	}
+	defer cp.Close()
+
+	ut, err := NewURLTest(GroupCommonOption{Name: "auto", URL: "http://example.com"}, URLTestOption{}, p0, []P.ProxyProvider{cp})
+	if err != nil {
+		t.Fatalf("NewURLTest failed: %v", err)
+	}
+	if ut.tolerance != 150 {
+		t.Fatalf("expected default tolerance 150, got %d", ut.tolerance)
+	}
+	if got := ut.Now(); got != "node-0" {
+		t.Fatalf("expected node-0, got %s", got)
+	}
+
+	// p1 becomes 100ms faster (200 <= 100 + 150): keep node-0.
+	p1.delay.Store(100)
+	ut.fastSingle.Reset()
+	if got := ut.Now(); got != "node-0" {
+		t.Fatalf("expected node-0 kept within default 150ms tolerance, got %s", got)
+	}
+
+	// p1 becomes 160ms faster (200 > 40 + 150): switch to node-1.
+	p1.delay.Store(40)
+	ut.fastSingle.Reset()
+	if got := ut.Now(); got != "node-1" {
+		t.Fatalf("expected switch to node-1 beyond 150ms tolerance, got %s", got)
+	}
+}
+
+func TestGroupBaseOnDialFailedWindowAndIgnoredErrors(t *testing.T) {
+	p0 := newDelayStubProxy("node-0", true, 50)
+	hc := provider.NewHealthCheck([]C.Proxy{p0}, "", 0, 0, false, nil)
+	cp, err := provider.NewCompatibleProvider("compat", []C.Proxy{p0}, hc)
+	if err != nil {
+		t.Fatalf("NewCompatibleProvider failed: %v", err)
+	}
+	defer cp.Close()
+
+	gb := NewGroupBase(GroupBaseOption{
+		Name:           "gb",
+		Type:           C.URLTest,
+		TestTimeout:    5000,
+		MaxFailedTimes: 5,
+		EmptyFallback:  p0,
+		Providers:      []P.ProxyProvider{cp},
+	})
+
+	triggered := make(chan struct{}, 4)
+	trigger := func() { triggered <- struct{}{} }
+
+	// Ignored errors must not increment failedTimes.
+	for i := 0; i < 6; i++ {
+		gb.onDialFailed(C.Shadowsocks, context.Canceled, trigger)
+		gb.onDialFailed(C.Shadowsocks, net.ErrClosed, trigger)
+	}
+	time.Sleep(30 * time.Millisecond)
+	gb.failedTestMux.Lock()
+	if gb.failedTimes != 0 {
+		gb.failedTestMux.Unlock()
+		t.Fatalf("expected failedTimes=0 after ignored errors, got %d", gb.failedTimes)
+	}
+	// Seed 4 failures 10s ago (> old 5s testTimeout, < new 30s minFailedResetWindow).
+	gb.failedTimes = 4
+	gb.failedTime = time.Now().Add(-10 * time.Second)
+	gb.failedTestMux.Unlock()
+
+	gb.onDialFailed(C.Shadowsocks, errors.New("remote timeout"), trigger)
+
+	select {
+	case <-triggered:
+	case <-time.After(time.Second):
+		t.Fatal("expected 5th failure within 30s window to trigger health check")
+	}
+
+	gb.failedTestMux.Lock()
+	if gb.failedTimes != 0 {
+		gb.failedTestMux.Unlock()
+		t.Fatalf("expected failedTimes reset to 0 after trigger, got %d", gb.failedTimes)
+	}
+	gb.failedTestMux.Unlock()
 }

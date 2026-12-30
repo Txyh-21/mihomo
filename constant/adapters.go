@@ -174,6 +174,61 @@ type Proxy interface {
 	URLTest(ctx context.Context, url string, expectedStatus utils.IntRanges[uint16]) (uint16, error)
 }
 
+type urlTestContextKey struct{}
+type healthCheckBgContextKey struct{}
+type perProxyTimeoutContextKey struct{}
+
+// WithURLTestContext marks ctx as originating from URLTest so real-traffic liveness tracking ignores it.
+func WithURLTestContext(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, urlTestContextKey{}, true)
+}
+
+// IsURLTestContext reports whether ctx originates from URLTest.
+func IsURLTestContext(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(urlTestContextKey{}).(bool)
+	return v
+}
+
+// WithHealthCheckBackground marks ctx as a background health check subject to hysteresis and active-traffic protection.
+func WithHealthCheckBackground(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, healthCheckBgContextKey{}, true)
+}
+
+// IsHealthCheckBackground reports whether ctx belongs to a background health check.
+func IsHealthCheckBackground(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(healthCheckBgContextKey{}).(bool)
+	return v
+}
+
+// WithPerProxyTimeout attaches an individual per-proxy timeout duration for group URLTest calls.
+func WithPerProxyTimeout(ctx context.Context, timeout time.Duration) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, perProxyTimeoutContextKey{}, timeout)
+}
+
+// PerProxyTimeout returns the per-proxy timeout stored on ctx, if any.
+func PerProxyTimeout(ctx context.Context) (time.Duration, bool) {
+	if ctx == nil {
+		return 0, false
+	}
+	v, ok := ctx.Value(perProxyTimeoutContextKey{}).(time.Duration)
+	return v, ok
+}
+
 // AdapterType is enum of adapter type
 type AdapterType int
 

@@ -141,7 +141,11 @@ func (f *Fallback) Set(name string) error {
 
 	f.selected.Store(name)
 	if !p.AliveForTestUrl(f.testUrl) {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond*time.Duration(5000))
+		timeout := f.testTimeout
+		if timeout == 0 {
+			timeout = 8000
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond*time.Duration(timeout))
 		defer cancel()
 		expectedStatus, _ := utils.NewUnsignedRanges[uint16](f.expectedStatus)
 		_, _ = p.URLTest(ctx, f.testUrl, expectedStatus)

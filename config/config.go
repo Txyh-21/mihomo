@@ -271,7 +271,7 @@ type RawProxyIPPool struct {
 	BaseCooldown     int   `yaml:"base-cooldown" json:"base-cooldown"`
 	MaxCooldown      int   `yaml:"max-cooldown" json:"max-cooldown"`
 	RaceCount        int   `yaml:"race-count" json:"race-count"`
-	RaceStaggerDelay int   `yaml:"race-stagger-delay" json:"race-stagger-delay"`
+	RaceStaggerDelay *int  `yaml:"race-stagger-delay" json:"race-stagger-delay"`
 }
 
 type RawClashForAndroid struct {
@@ -503,6 +503,7 @@ func Parse(buf []byte) (*Config, error) {
 func DefaultRawConfig() *RawConfig {
 	defaultProxyIPPool := resolver.DefaultProxyIPPoolConfig()
 	proxyIPPoolEnable := defaultProxyIPPool.Enable
+	proxyIPPoolRaceStaggerDelay := int(defaultProxyIPPool.RaceStaggerDelay / time.Millisecond)
 	return &RawConfig{
 		AllowLan:          false,
 		BindAddress:       "*",
@@ -568,7 +569,7 @@ func DefaultRawConfig() *RawConfig {
 			BaseCooldown:     int(defaultProxyIPPool.BaseCooldown / time.Second),
 			MaxCooldown:      int(defaultProxyIPPool.MaxCooldown / time.Second),
 			RaceCount:        defaultProxyIPPool.RaceCount,
-			RaceStaggerDelay: int(defaultProxyIPPool.RaceStaggerDelay / time.Millisecond),
+			RaceStaggerDelay: &proxyIPPoolRaceStaggerDelay,
 		},
 		NTP: RawNTP{
 			Enable:        false,
@@ -928,7 +929,9 @@ func parseProxyIPPool(raw RawProxyIPPool) resolver.ProxyIPPoolConfig {
 	cfg.BaseCooldown = time.Duration(raw.BaseCooldown) * time.Second
 	cfg.MaxCooldown = time.Duration(raw.MaxCooldown) * time.Second
 	cfg.RaceCount = raw.RaceCount
-	cfg.RaceStaggerDelay = time.Duration(raw.RaceStaggerDelay) * time.Millisecond
+	if raw.RaceStaggerDelay != nil {
+		cfg.RaceStaggerDelay = time.Duration(*raw.RaceStaggerDelay) * time.Millisecond
+	}
 	return resolver.NormalizeProxyIPPoolConfig(cfg)
 }
 

@@ -153,11 +153,11 @@ func TestDefaultAndNormalizeProxyIPPoolConfig(t *testing.T) {
 	require.Equal(t, 16, def.MaxPoolSize)
 	require.Equal(t, 30*time.Minute, def.IPTTL)
 	require.Equal(t, 2*time.Second, def.ProbeTimeout)
-	require.Equal(t, 3, def.ProbeAttempts)
+	require.Equal(t, 2, def.ProbeAttempts)
 	require.Equal(t, 30*time.Second, def.BaseCooldown)
 	require.Equal(t, 5*time.Minute, def.MaxCooldown)
 	require.Equal(t, 3, def.RaceCount)
-	require.Equal(t, time.Duration(0), def.RaceStaggerDelay)
+	require.Equal(t, 200*time.Millisecond, def.RaceStaggerDelay)
 
 	// Preserves Enable: false and fills non-positive numeric fields with defaults.
 	norm := NormalizeProxyIPPoolConfig(ProxyIPPoolConfig{
@@ -2164,3 +2164,57 @@ func TestSingleIPAndAllUnhealthySurvivorProtection(t *testing.T) {
 	require.Greater(t, baseMulti.uncachedCalls.Load(), int64(0))
 	poolMulti.mu.RUnlock()
 }
+
+func TestProxyIPPoolHandshakeVerifiedBeatsLowerTCPRTTAndBucketStickiness(t *testing.T) {
+	ipTCPFast := netip.MustParseAddr("10.120.0.1")
+	ipVerifiedA := netip.MustParseAddr("10.120.0.2")
+	ipVerifiedB := netip.MustParseAddr("10.120.0.3")
+
+	cfg := DefaultProxyIPPoolConfig()
+	cfg.SampleCount = 1
+	cfg.IPTTL = 10 * time.Minute
+
+	pool := NewProxyPoolResolver(nil, cfg)
+	defer func() {
+		pool.Close()
+		pool.waitBackground()
+	}()
+
+	host := "hs-rank.example.com"
+	pool.RecordDialSuccess(host, "443", "", ipTCPFast, 40*time.Millisecond)
+	pool.RecordDialSuccess(host, "443", "", ipVerifiedA, 120*time.Millisecond)
+	pool.RecordDialSuccess(host, "443", "", ipVerifiedB, 180*time.Millisecond)
+	pool.RecordHandshakeSuccess(host, "443", "", ipVerifiedA)
+	time.Sleep(2 * time.Millisecond)
+	pool.RecordHandshakeSuccess(host, "443", "", ipVerifiedB)
+
+	pool.mu.Lock()
+	dp := pool.domains[host]
+	dp.sampled = true
+	dp.lastSample = time.Now()
+	dp.targets[targetKey{port: "443"}].lastProbe = time.Now()
+	pool.mu.Unlock()
+
+	primary, backup := pool.SelectCandidateWaves("tcp", host, "443", "", nil, nil)
+	require.Empty(t, backup)
+	// Verified B (180ms, most recently handshake-verified) beats Verified A (120ms, same 100ms bucket)
+	// and both verified IPs beat unverified TCP-only 40ms IP.
+	require.Equal(t, []netip.Addr{ipVerifiedB, ipVerifiedA, ipTCPFast}, primary)
+
+	// Hot reload PatchFrom preserves lastHandshakeSuccess and ranking order.
+	pool2 := NewProxyPoolResolver(nil, cfg)
+	defer func() {
+		pool2.Close()
+		pool2.waitBackground()
+	}()
+	pool2.PatchFrom(pool)
+
+	pool2.mu.RLock()
+	hB := pool2.domains[host].targets[targetKey{port: "443"}].health[ipVerifiedB]
+	require.False(t, hB.lastHandshakeSuccess.IsZero(), "PatchFrom must preserve lastHandshakeSuccess")
+	pool2.mu.RUnlock()
+
+	primary2, _ := pool2.SelectCandidateWaves("tcp", host, "443", "", nil, nil)
+	require.Equal(t, []netip.Addr{ipVerifiedB, ipVerifiedA, ipTCPFast}, primary2)
+}
+

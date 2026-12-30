@@ -22,11 +22,11 @@ func TestProxyIPPoolConfigDefaultsAndYAML(t *testing.T) {
 	assert.Equal(t, 16, defaults.MaxPoolSize)
 	assert.Equal(t, 1800*time.Second, defaults.IPTTL)
 	assert.Equal(t, 2000*time.Millisecond, defaults.ProbeTimeout)
-	assert.Equal(t, 3, defaults.ProbeAttempts)
+	assert.Equal(t, 2, defaults.ProbeAttempts)
 	assert.Equal(t, 30*time.Second, defaults.BaseCooldown)
 	assert.Equal(t, 300*time.Second, defaults.MaxCooldown)
 	assert.Equal(t, 3, defaults.RaceCount)
-	assert.Equal(t, time.Duration(0), defaults.RaceStaggerDelay)
+	assert.Equal(t, 200*time.Millisecond, defaults.RaceStaggerDelay)
 
 	t.Run("OmittedSectionDefaultsEnabled", func(t *testing.T) {
 		cfg, err := config.Parse([]byte("mode: rule\n"))
@@ -56,6 +56,17 @@ proxy-ip-pool:
 		expected := defaults
 		expected.SampleCount = 5
 		expected.RaceStaggerDelay = 120 * time.Millisecond
+		assert.Equal(t, expected, cfg.ProxyIPPool)
+	})
+
+	t.Run("ExplicitZeroRaceStaggerDelayPreserved", func(t *testing.T) {
+		cfg, err := config.Parse([]byte(`
+proxy-ip-pool:
+  race-stagger-delay: 0
+`))
+		require.NoError(t, err)
+		expected := defaults
+		expected.RaceStaggerDelay = 0
 		assert.Equal(t, expected, cfg.ProxyIPPool)
 	})
 
@@ -120,7 +131,9 @@ proxy-ip-pool:
   race-stagger-delay: -50
 `))
 		require.NoError(t, err)
-		assert.Equal(t, defaults, cfg.ProxyIPPool)
+		expected := defaults
+		expected.RaceStaggerDelay = 0
+		assert.Equal(t, expected, cfg.ProxyIPPool)
 	})
 }
 

@@ -11,6 +11,7 @@ import (
 	"github.com/metacubex/mihomo/adapter/outbound"
 	"github.com/metacubex/mihomo/common/atomic"
 	"github.com/metacubex/mihomo/common/utils"
+	"github.com/metacubex/mihomo/component/resolver"
 	C "github.com/metacubex/mihomo/constant"
 	P "github.com/metacubex/mihomo/constant/provider"
 	"github.com/metacubex/mihomo/log"
@@ -92,7 +93,7 @@ func NewGroupBase(opt GroupBaseOption) *GroupBase {
 	}
 
 	if gb.testTimeout == 0 {
-		gb.testTimeout = 5000
+		gb.testTimeout = 8000
 	}
 	if gb.maxFailedTimes == 0 {
 		gb.maxFailedTimes = 5
@@ -234,13 +235,17 @@ func (gb *GroupBase) GetProxies(touch bool) []C.Proxy {
 	return proxies
 }
 
-const urlTestConcurrencyLimit = 16
+const (
+	urlTestConcurrencyLimit = 8
+	minFailedResetWindow    = 30 * time.Second
+)
 
 func (gb *GroupBase) URLTest(ctx context.Context, url string, expectedStatus utils.IntRanges[uint16]) (map[string]uint16, error) {
 	var wg sync.WaitGroup
 	var lock sync.Mutex
 	mp := map[string]uint16{}
 	proxies := gb.GetProxies(false)
+	perProxyTimeout, hasPerProxyTimeout := C.PerProxyTimeout(ctx)
 	sem := make(chan struct{}, urlTestConcurrencyLimit)
 loop:
 	for _, proxy := range proxies {
@@ -256,7 +261,13 @@ loop:
 				<-sem
 				wg.Done()
 			}()
-			delay, err := proxy.URLTest(ctx, url, expectedStatus)
+			pCtx := ctx
+			var pCancel context.CancelFunc
+			if hasPerProxyTimeout && perProxyTimeout > 0 {
+				pCtx, pCancel = context.WithTimeout(ctx, perProxyTimeout)
+				defer pCancel()
+			}
+			delay, err := proxy.URLTest(pCtx, url, expectedStatus)
 			if err == nil {
 				lock.Lock()
 				mp[proxy.Name()] = delay
@@ -278,7 +289,7 @@ func (gb *GroupBase) onDialFailed(adapterType C.AdapterType, err error, fn func(
 		return
 	}
 
-	if errors.Is(err, C.ErrNotSupport) {
+	if err == nil || errors.Is(err, C.ErrNotSupport) || errors.Is(err, context.Canceled) || resolver.IsLocalClosedError(err) {
 		return
 	}
 
@@ -291,21 +302,24 @@ func (gb *GroupBase) onDialFailed(adapterType C.AdapterType, err error, fn func(
 		gb.failedTestMux.Lock()
 		defer gb.failedTestMux.Unlock()
 
-		gb.failedTimes++
-		if gb.failedTimes == 1 {
+		window := time.Duration(gb.testTimeout) * time.Millisecond
+		if window < minFailedResetWindow {
+			window = minFailedResetWindow
+		}
+		now := time.Now()
+		if gb.failedTimes == 0 || now.Sub(gb.failedTime) > window {
+			gb.failedTimes = 1
+			gb.failedTime = now
 			log.Debugln("ProxyGroup: %s first failed", gb.Name())
-			gb.failedTime = time.Now()
-		} else {
-			if time.Since(gb.failedTime) > time.Duration(gb.testTimeout)*time.Millisecond {
-				gb.failedTimes = 0
-				return
-			}
+			return
+		}
 
-			log.Debugln("ProxyGroup: %s failed count: %d", gb.Name(), gb.failedTimes)
-			if gb.failedTimes >= gb.maxFailedTimes {
-				log.Warnln("because %s failed multiple times, activate health check", gb.Name())
-				fn()
-			}
+		gb.failedTimes++
+		log.Debugln("ProxyGroup: %s failed count: %d", gb.Name(), gb.failedTimes)
+		if gb.failedTimes >= gb.maxFailedTimes {
+			gb.failedTimes = 0
+			log.Warnln("because %s failed multiple times, activate health check", gb.Name())
+			fn()
 		}
 	}()
 }

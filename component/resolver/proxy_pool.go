@@ -24,9 +24,10 @@ import (
 const (
 	proxyPoolEWMAAlpha                 = 0.3
 	proxyPoolResampleInterval          = 2 * time.Minute
-	proxyPoolReprobeInterval           = 2 * time.Minute
+	proxyPoolReprobeInterval           = 5 * time.Minute
 	proxyPoolMinPoolRetryDelay         = 30 * time.Second
 	proxyPoolLossPenalty               = 500 * time.Millisecond
+	proxyPoolRTTBucketSize             = 100 * time.Millisecond
 	proxyPoolMaxProbeConcurrent        = 8
 	proxyPoolMaxGlobalSampleConcurrent = 4
 	proxyPoolMaxGlobalProbeConcurrent  = 12
@@ -74,11 +75,11 @@ func DefaultProxyIPPoolConfig() ProxyIPPoolConfig {
 		MaxPoolSize:      16,
 		IPTTL:            30 * time.Minute,
 		ProbeTimeout:     2 * time.Second,
-		ProbeAttempts:    3,
+		ProbeAttempts:    2,
 		BaseCooldown:     30 * time.Second,
 		MaxCooldown:      5 * time.Minute,
 		RaceCount:        3,
-		RaceStaggerDelay: 0,
+		RaceStaggerDelay: 200 * time.Millisecond,
 	}
 }
 
@@ -362,6 +363,7 @@ type ipHealth struct {
 	hsHardFails            int
 	handshakeCooldownUntil time.Time
 	lastHandshakeFail      time.Time
+	lastHandshakeSuccess   time.Time
 }
 
 type targetState struct {
@@ -495,7 +497,7 @@ func (p *ProxyPoolResolver) PatchFrom(old *ProxyPoolResolver) {
 				}
 				// Preserve positive RTT/probe history while clearing transient cooldowns
 				// and 100% dead-probe loss markers on reload.
-				if !oldH.probed && oldH.ewmaRTT <= 0 && oldH.successCount == 0 {
+				if !oldH.probed && oldH.ewmaRTT <= 0 && oldH.successCount == 0 && oldH.lastHandshakeSuccess.IsZero() {
 					continue
 				}
 				lossRate := oldH.lastLossRate
@@ -503,12 +505,13 @@ func (p *ProxyPoolResolver) PatchFrom(old *ProxyPoolResolver) {
 					lossRate = 0
 				}
 				newTS.health[ip] = &ipHealth{
-					ewmaRTT:      oldH.ewmaRTT,
-					lastProbe:    oldH.lastProbe,
-					probed:       oldH.probed,
-					successCount: oldH.successCount,
-					lastSuccess:  oldH.lastSuccess,
-					lastLossRate: lossRate,
+					ewmaRTT:              oldH.ewmaRTT,
+					lastProbe:            oldH.lastProbe,
+					probed:               oldH.probed,
+					successCount:         oldH.successCount,
+					lastSuccess:          oldH.lastSuccess,
+					lastLossRate:         lossRate,
+					lastHandshakeSuccess: oldH.lastHandshakeSuccess,
 				}
 			}
 			newDP.targets[tKey] = newTS
@@ -1095,6 +1098,7 @@ func (p *ProxyPoolResolver) RecordHandshakeSuccess(host, port, scope string, ip 
 	h.hsHardFails = 0
 	h.handshakeCooldownUntil = time.Time{}
 	h.lastHandshakeFail = time.Time{}
+	h.lastHandshakeSuccess = now
 	h.probed = true
 	h.lastSuccess = now
 	p.mu.Unlock()
@@ -1861,17 +1865,19 @@ func (p *ProxyPoolResolver) hasActiveHandshakePenalty(h *ipHealth, now time.Time
 }
 
 type ipEval struct {
-	ip                 netip.Addr
-	inCooldown         bool
-	tier               int // 0: clean probed, 1: unprobed / handshake probation, 2: degraded/previously failed
-	ewmaRTT            time.Duration
-	failCount          int
-	handshakeFailCount int
-	lossRate           float64
-	cooldownUntil      time.Time
-	tcpCooldown        bool
-	handshakeCooldown  bool
-	lastSeen           time.Time
+	ip                   netip.Addr
+	inCooldown           bool
+	tier                 int // 0: clean probed, 1: unprobed / handshake probation, 2: degraded/previously failed
+	ewmaRTT              time.Duration
+	failCount            int
+	handshakeFailCount   int
+	handshakeVerified    bool
+	lastHandshakeSuccess time.Time
+	lossRate             float64
+	cooldownUntil        time.Time
+	tcpCooldown          bool
+	handshakeCooldown    bool
+	lastSeen             time.Time
 }
 
 func (p *ProxyPoolResolver) evalTargetHealth(dp *domainPool, ts *targetState, ip netip.Addr, now time.Time) ipEval {
@@ -1947,15 +1953,21 @@ func (p *ProxyPoolResolver) evalFromSingleHealth(ip netip.Addr, entry *ipEntry, 
 	effCD := effectiveCooldown(h)
 	tcpCD := now.Before(h.cooldownUntil)
 	hsCD := now.Before(h.handshakeCooldownUntil)
+	hsTTL := p.cfg.IPTTL
+	if hsTTL <= 0 {
+		hsTTL = DefaultProxyIPPoolConfig().IPTTL
+	}
 	ev := ipEval{
-		ip:                 ip,
-		ewmaRTT:            h.ewmaRTT,
-		failCount:          h.failCount,
-		handshakeFailCount: h.handshakeFailCount,
-		lossRate:           h.lastLossRate,
-		cooldownUntil:      effCD,
-		tcpCooldown:        tcpCD,
-		handshakeCooldown:  hsCD,
+		ip:                   ip,
+		ewmaRTT:              h.ewmaRTT,
+		failCount:            h.failCount,
+		handshakeFailCount:   h.handshakeFailCount,
+		lastHandshakeSuccess: h.lastHandshakeSuccess,
+		handshakeVerified:    !h.lastHandshakeSuccess.IsZero() && h.handshakeFailCount == 0 && now.Sub(h.lastHandshakeSuccess) < hsTTL,
+		lossRate:             h.lastLossRate,
+		cooldownUntil:        effCD,
+		tcpCooldown:          tcpCD,
+		handshakeCooldown:    hsCD,
 	}
 	if entry != nil {
 		ev.lastSeen = entry.lastSeen
@@ -2077,6 +2089,17 @@ func healthyLess(a, b ipEval) bool {
 	}
 	switch a.tier {
 	case 0:
+		if a.handshakeVerified != b.handshakeVerified {
+			return a.handshakeVerified
+		}
+		aBucket := a.ewmaRTT / proxyPoolRTTBucketSize
+		bBucket := b.ewmaRTT / proxyPoolRTTBucketSize
+		if aBucket != bBucket {
+			return aBucket < bBucket
+		}
+		if a.handshakeVerified && !a.lastHandshakeSuccess.Equal(b.lastHandshakeSuccess) {
+			return a.lastHandshakeSuccess.After(b.lastHandshakeSuccess)
+		}
 		if a.ewmaRTT != b.ewmaRTT {
 			return a.ewmaRTT < b.ewmaRTT
 		}
