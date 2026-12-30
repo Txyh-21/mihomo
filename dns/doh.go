@@ -54,6 +54,7 @@ type dohClientEntry struct {
 	ready     chan struct{}
 	warmup    bool
 	started   atomic.Bool
+	closed    atomic.Bool
 	readyOnce sync.Once
 }
 
@@ -73,6 +74,11 @@ func (e *dohClientEntry) markReady() {
 	e.readyOnce.Do(func() {
 		close(e.ready)
 	})
+}
+
+func (e *dohClientEntry) markClosed() {
+	e.closed.Store(true)
+	e.markReady()
 }
 
 // dnsOverHTTPS is a struct that implements the Upstream interface for the
@@ -195,28 +201,24 @@ func (doh *dnsOverHTTPS) Close() (err error) {
 	defer doh.clientMu.Unlock()
 
 	runtime.SetFinalizer(doh, nil)
-
-	if doh.client == nil {
-		return nil
-	}
-
-	doh.client.markReady()
-	err = doh.closeClient(doh.client.client)
-	doh.client = nil
-	return err
+	return doh.closeCurrentClientLocked()
 }
 
 func (doh *dnsOverHTTPS) ResetConnection() {
 	doh.clientMu.Lock()
 	defer doh.clientMu.Unlock()
 
-	if doh.client == nil {
-		return
-	}
+	_ = doh.closeCurrentClientLocked()
+}
 
-	doh.client.markReady()
-	_ = doh.closeClient(doh.client.client)
+func (doh *dnsOverHTTPS) closeCurrentClientLocked() error {
+	if doh.client == nil {
+		return nil
+	}
+	old := doh.client
 	doh.client = nil
+	old.markClosed()
+	return doh.closeClient(old.client)
 }
 
 // closeClient cleans up resources used by client if necessary.
@@ -229,17 +231,32 @@ func (doh *dnsOverHTTPS) closeClient(client *http.Client) (err error) {
 // dohClientEntry instance.
 func (doh *dnsOverHTTPS) exchangeHTTPS(ctx context.Context, entry *dohClientEntry, req *D.Msg) (resp *D.Msg, err error) {
 	isWarmupLeader := false
-	if entry.warmup {
+	for attempt := 0; attempt < 2; attempt++ {
+		if !entry.warmup {
+			break
+		}
 		if entry.started.CompareAndSwap(false, true) {
 			isWarmupLeader = true
 			defer entry.markReady()
-		} else {
-			select {
-			case <-entry.ready:
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			}
+			break
 		}
+		select {
+		case <-entry.ready:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		if !entry.closed.Load() {
+			break
+		}
+		// The awaited client was closed/replaced (e.g. leader failed & resetClient created
+		// a replacement, or Close/ResetConnection tore down the transport).
+		doh.clientMu.Lock()
+		next := doh.client
+		doh.clientMu.Unlock()
+		if next == nil || next == entry {
+			return nil, net.ErrClosed
+		}
+		entry = next
 	}
 
 	client := entry.client
@@ -349,13 +366,8 @@ func (doh *dnsOverHTTPS) resetClient(ctx context.Context, failed *dohClientEntry
 		doh.resetQUICConfig()
 	}
 
-	oldEntry := doh.client
-	if oldEntry != nil {
-		oldEntry.markReady()
-		closeErr := doh.closeClient(oldEntry.client)
-		if closeErr != nil {
-			log.Warnln("warning: failed to close the old http client: %v", closeErr)
-		}
+	if closeErr := doh.closeCurrentClientLocked(); closeErr != nil {
+		log.Warnln("warning: failed to close the old http client: %v", closeErr)
 	}
 
 	log.Debugln("re-creating the http client due to %v", resetErr)

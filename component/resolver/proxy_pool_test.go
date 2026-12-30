@@ -1766,6 +1766,7 @@ func TestProxyPoolPatchFromCarriesWarmStateAndResetsCooldowns(t *testing.T) {
 		lastSeen:  time.Now().Add(-15 * time.Minute),
 	}
 	dp.targets[targetKey{port: "443"}].lastProbe = time.Now()
+	dp.targets[targetKey{port: "443"}].health[ip2].lastLossRate = 1.0
 	oldPool.mu.Unlock()
 
 	oldPool.Close()
@@ -1777,7 +1778,7 @@ func TestProxyPoolPatchFromCarriesWarmStateAndResetsCooldowns(t *testing.T) {
 	// proxyHosts must NOT be copied from old pool.
 	require.False(t, newPool.IsProxyHost("warm.example.com"))
 
-	// Warm non-expired IPs and RTT ordering must be preserved, expired IP dropped, cooldowns cleared.
+	// Warm non-expired IPs and RTT ordering must be preserved, expired IP dropped, cooldowns and 100% loss cleared.
 	primary, backup := newPool.SelectCandidateWaves("tcp", "warm.example.com", "443", "", nil, nil)
 	require.Equal(t, []netip.Addr{ip1, ip2}, primary)
 	require.Empty(t, backup)
@@ -1791,6 +1792,7 @@ func TestProxyPoolPatchFromCarriesWarmStateAndResetsCooldowns(t *testing.T) {
 	require.NotNil(t, h2)
 	require.Equal(t, 0, h2.handshakeFailCount, "PatchFrom must reset transient handshake cooldowns")
 	require.True(t, h2.handshakeCooldownUntil.IsZero())
+	require.Zero(t, h2.lastLossRate, "PatchFrom must reset 100% dead-probe loss marker")
 	newPool.mu.RUnlock()
 }
 

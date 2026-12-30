@@ -328,6 +328,16 @@ func registerProxyHosts(proxies map[string]C.Proxy, providers map[string]P.Proxy
 	}
 }
 
+func installProxyPoolResolver(base resolver.Resolver, oldPool *resolver.ProxyPoolResolver, proxyPoolCfg resolver.ProxyIPPoolConfig) {
+	if proxyPoolCfg.Enable {
+		newPool := resolver.NewProxyPoolResolver(base, proxyPoolCfg)
+		newPool.PatchFrom(oldPool)
+		resolver.ProxyServerHostResolver = newPool
+		return
+	}
+	resolver.ProxyServerHostResolver = base
+}
+
 func updateDNS(c *config.DNS, generalIPv6 bool, proxyPoolCfg resolver.ProxyIPPoolConfig) resolver.Resolver {
 	oldPool, _ := resolver.ProxyServerHostResolver.(*resolver.ProxyPoolResolver)
 	if oldPool != nil {
@@ -340,9 +350,7 @@ func updateDNS(c *config.DNS, generalIPv6 bool, proxyPoolCfg resolver.ProxyIPPoo
 		resolver.DefaultHostMapper = nil
 		resolver.DefaultService = nil
 		if proxyPoolCfg.Enable {
-			newPool := resolver.NewProxyPoolResolver(resolver.SystemResolver, proxyPoolCfg)
-			newPool.PatchFrom(oldPool)
-			resolver.ProxyServerHostResolver = newPool
+			installProxyPoolResolver(resolver.SystemResolver, oldPool, proxyPoolCfg)
 		} else {
 			resolver.ProxyServerHostResolver = nil
 		}
@@ -398,13 +406,7 @@ func updateDNS(c *config.DNS, generalIPv6 bool, proxyPoolCfg resolver.ProxyIPPoo
 	} else {
 		proxyBase = r.Resolver
 	}
-	if proxyPoolCfg.Enable {
-		newPool := resolver.NewProxyPoolResolver(proxyBase, proxyPoolCfg)
-		newPool.PatchFrom(oldPool)
-		resolver.ProxyServerHostResolver = newPool
-	} else {
-		resolver.ProxyServerHostResolver = proxyBase
-	}
+	installProxyPoolResolver(proxyBase, oldPool, proxyPoolCfg)
 
 	if r.DirectResolver.Invalid() {
 		resolver.DirectHostResolver = r.DirectResolver

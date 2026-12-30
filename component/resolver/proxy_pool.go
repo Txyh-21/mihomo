@@ -258,6 +258,18 @@ func shouldPenalizeHandshakeError(ctx context.Context, err error) bool {
 	return true
 }
 
+func isConnectionRefusedError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, syscall.ECONNREFUSED) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "connection refused") ||
+		strings.Contains(msg, "actively refused")
+}
+
 // isHardDialError reports whether a TCP dial failure represents a definite dead
 // endpoint (e.g. connection refused) that should enter cooldown immediately on
 // the first failure. A nil error preserves the legacy hard-cooldown contract
@@ -266,12 +278,7 @@ func isHardDialError(err error) bool {
 	if err == nil {
 		return true
 	}
-	if errors.Is(err, syscall.ECONNREFUSED) {
-		return true
-	}
-	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "connection refused") ||
-		strings.Contains(msg, "actively refused")
+	return isConnectionRefusedError(err)
 }
 
 // isHardHandshakeError reports whether a wire-level TLS/REALITY handshake error
@@ -288,7 +295,7 @@ func isHardHandshakeError(err error) bool {
 	if errors.As(err, &netErr) && netErr.Timeout() {
 		return false
 	}
-	if errors.Is(err, syscall.ECONNREFUSED) {
+	if isConnectionRefusedError(err) {
 		return true
 	}
 	msg := strings.ToLower(err.Error())
@@ -302,9 +309,7 @@ func isHardHandshakeError(err error) bool {
 		strings.Contains(msg, "certificate"),
 		strings.Contains(msg, "no application protocol"),
 		strings.Contains(msg, "unrecognized name"),
-		strings.Contains(msg, "record overflow"),
-		strings.Contains(msg, "connection refused"),
-		strings.Contains(msg, "actively refused"):
+		strings.Contains(msg, "record overflow"):
 		return true
 	default:
 		// EOF, timeouts, tls: first record, connection reset, and wsarecv aborts
@@ -488,9 +493,14 @@ func (p *ProxyPoolResolver) PatchFrom(old *ProxyPoolResolver) {
 				if _, ok := newDP.ips[ip]; !ok {
 					continue
 				}
-				// Preserve positive RTT/probe history while clearing transient cooldowns on reload.
+				// Preserve positive RTT/probe history while clearing transient cooldowns
+				// and 100% dead-probe loss markers on reload.
 				if !oldH.probed && oldH.ewmaRTT <= 0 && oldH.successCount == 0 {
 					continue
+				}
+				lossRate := oldH.lastLossRate
+				if lossRate >= 1.0 {
+					lossRate = 0
 				}
 				newTS.health[ip] = &ipHealth{
 					ewmaRTT:      oldH.ewmaRTT,
@@ -498,7 +508,7 @@ func (p *ProxyPoolResolver) PatchFrom(old *ProxyPoolResolver) {
 					probed:       oldH.probed,
 					successCount: oldH.successCount,
 					lastSuccess:  oldH.lastSuccess,
-					lastLossRate: oldH.lastLossRate,
+					lastLossRate: lossRate,
 				}
 			}
 			newDP.targets[tKey] = newTS
@@ -929,25 +939,66 @@ func (p *ProxyPoolResolver) SelectCandidateWaves(network, host, port, scope stri
 	return primary, backup
 }
 
+func (p *ProxyPoolResolver) prepareTargetRecord(host string, ip netip.Addr) (domain string, normIP netip.Addr, inStatic bool, ok bool) {
+	if p == nil || !p.cfg.Enable || p.Closed() {
+		return "", netip.Addr{}, false, false
+	}
+	if _, isIP := parseLiteralIP(host); isIP {
+		return "", netip.Addr{}, false, false
+	}
+	normIP = ip.Unmap()
+	if !isUsablePoolIP(normIP) {
+		return "", netip.Addr{}, false, false
+	}
+	domain = normalizeDomain(host)
+	if domain == "" {
+		return "", netip.Addr{}, false, false
+	}
+	_, inStatic = searchStaticHosts(host, domain)
+	return domain, normIP, inStatic, true
+}
+
+func (p *ProxyPoolResolver) relieveIfNoHealthyLocked(dp *domainPool, ts *targetState, inStatic bool, now time.Time) (netip.Addr, bool) {
+	if hasHealthyTargetIPLocked(dp, ts, now) {
+		return netip.Addr{}, false
+	}
+	survivor, relieved := p.ensureSurvivorLocked(dp, ts, now)
+	if !inStatic {
+		dp.refreshProbeAll = true
+		p.startSampleLocked(dp)
+	}
+	return survivor, relieved
+}
+
+func logPoolFailure(kind, label string, ip netip.Addr, err error, count int, cooldown time.Duration, survivor netip.Addr, relieved bool) {
+	if relieved && survivor == ip {
+		cooldown = 0
+	}
+	countKey := "fail"
+	event := "dial failed"
+	if kind == "handshake" {
+		countKey = "hs_fail"
+		event = fmt.Sprintf("handshake failed: %v", err)
+	}
+	switch {
+	case relieved && survivor == ip:
+		log.Infoln("[ProxyIPPool] %s IP %s %s (%s=%d, cooldown=0s, survivor kept)", label, ip, event, countKey, count)
+	case relieved:
+		log.Infoln("[ProxyIPPool] %s IP %s %s (%s=%d, cooldown=%s, kept survivor %s)", label, ip, event, countKey, count, formatDuration(cooldown), survivor)
+	case cooldown == 0:
+		log.Infoln("[ProxyIPPool] %s IP %s %s (transient %s=%d, degraded only)", label, ip, event, countKey, count)
+	default:
+		log.Infoln("[ProxyIPPool] %s IP %s %s (%s=%d, cooldown=%s)", label, ip, event, countKey, count, formatDuration(cooldown))
+	}
+}
+
 // RecordDialSuccess records a successful TCP dial to (host, port, scope, ip),
 // resetting TCP failure/cooldown state and updating EWMA RTT without altering handshake health.
 func (p *ProxyPoolResolver) RecordDialSuccess(host, port, scope string, ip netip.Addr, rtt time.Duration) {
-	if p == nil || !p.cfg.Enable || p.Closed() {
+	domain, normIP, inStatic, ok := p.prepareTargetRecord(host, ip)
+	if !ok {
 		return
 	}
-	if _, isIP := parseLiteralIP(host); isIP {
-		return
-	}
-	ip = ip.Unmap()
-	if !isUsablePoolIP(ip) {
-		return
-	}
-	domain := normalizeDomain(host)
-	if domain == "" {
-		return
-	}
-
-	_, inStatic := searchStaticHosts(host, domain)
 	now := time.Now()
 	if rtt < time.Microsecond {
 		rtt = time.Microsecond
@@ -960,10 +1011,10 @@ func (p *ProxyPoolResolver) RecordDialSuccess(host, port, scope string, ip netip
 	}
 	dp := p.getOrCreateDomainLocked(domain)
 	if !inStatic {
-		p.mergeIPsLocked(dp, []netip.Addr{ip}, now)
+		p.mergeIPsLocked(dp, []netip.Addr{normIP}, now)
 	}
 	ts := dp.getOrCreateTarget(port, scope, nil)
-	h := ts.getOrCreateHealth(ip)
+	h := ts.getOrCreateHealth(normIP)
 	h.failCount = 0
 	h.tcpHardFails = 0
 	h.lastDialFail = time.Time{}
@@ -988,22 +1039,10 @@ func (p *ProxyPoolResolver) RecordDialFailure(host, port, scope string, ip netip
 // cooldown starting on the second failure. When no healthy IP would remain on the
 // target, the least-bad survivor's hard cooldown is cleared and background refresh runs.
 func (p *ProxyPoolResolver) RecordDialFailureWithErr(host, port, scope string, ip netip.Addr, err error) {
-	if p == nil || !p.cfg.Enable || p.Closed() {
+	domain, normIP, inStatic, ok := p.prepareTargetRecord(host, ip)
+	if !ok {
 		return
 	}
-	if _, isIP := parseLiteralIP(host); isIP {
-		return
-	}
-	ip = ip.Unmap()
-	if !isUsablePoolIP(ip) {
-		return
-	}
-	domain := normalizeDomain(host)
-	if domain == "" {
-		return
-	}
-
-	_, inStatic := searchStaticHosts(host, domain)
 	hard := isHardDialError(err)
 	now := time.Now()
 
@@ -1014,7 +1053,7 @@ func (p *ProxyPoolResolver) RecordDialFailureWithErr(host, port, scope string, i
 	}
 	dp := p.getOrCreateDomainLocked(domain)
 	ts := dp.getOrCreateTarget(port, scope, nil)
-	h := ts.getOrCreateHealth(ip)
+	h := ts.getOrCreateHealth(normIP)
 	h.failCount++
 	h.lastDialFail = now
 	h.probed = true
@@ -1026,53 +1065,19 @@ func (p *ProxyPoolResolver) RecordDialFailureWithErr(host, port, scope string, i
 		h.cooldownUntil = now.Add(cooldown)
 	}
 	failCount := h.failCount
-
-	noHealthy := !hasHealthyTargetIPLocked(dp, ts, now)
-	var survivor netip.Addr
-	var relieved bool
-	if noHealthy {
-		survivor, relieved = p.ensureSurvivorLocked(dp, ts, now)
-		if !inStatic {
-			dp.refreshProbeAll = true
-			p.startSampleLocked(dp)
-		}
-	}
+	survivor, relieved := p.relieveIfNoHealthyLocked(dp, ts, inStatic, now)
 	p.mu.Unlock()
 
-	if relieved && survivor == ip {
-		cooldown = 0
-	}
-	switch {
-	case relieved && survivor == ip:
-		log.Infoln("[ProxyIPPool] %s IP %s dial failed (fail=%d, cooldown=0s, survivor kept)", formatTargetLabel(domain, port, scope), ip, failCount)
-	case relieved:
-		log.Infoln("[ProxyIPPool] %s IP %s dial failed (fail=%d, cooldown=%s, kept survivor %s)", formatTargetLabel(domain, port, scope), ip, failCount, formatDuration(cooldown), survivor)
-	case cooldown == 0:
-		log.Infoln("[ProxyIPPool] %s IP %s dial failed (transient fail=%d, degraded only)", formatTargetLabel(domain, port, scope), ip, failCount)
-	default:
-		log.Infoln("[ProxyIPPool] %s IP %s dial failed (fail=%d, cooldown=%s)", formatTargetLabel(domain, port, scope), ip, failCount, formatDuration(cooldown))
-	}
+	logPoolFailure("dial", formatTargetLabel(domain, port, scope), normIP, err, failCount, cooldown, survivor, relieved)
 }
 
 // RecordHandshakeSuccess records a successful wire-level TLS/REALITY handshake to
 // (host, port, scope, ip), clearing any handshake failure/cooldown penalty.
 func (p *ProxyPoolResolver) RecordHandshakeSuccess(host, port, scope string, ip netip.Addr) {
-	if p == nil || !p.cfg.Enable || p.Closed() {
+	domain, normIP, inStatic, ok := p.prepareTargetRecord(host, ip)
+	if !ok {
 		return
 	}
-	if _, isIP := parseLiteralIP(host); isIP {
-		return
-	}
-	ip = ip.Unmap()
-	if !isUsablePoolIP(ip) {
-		return
-	}
-	domain := normalizeDomain(host)
-	if domain == "" {
-		return
-	}
-
-	_, inStatic := searchStaticHosts(host, domain)
 	now := time.Now()
 
 	p.mu.Lock()
@@ -1082,10 +1087,10 @@ func (p *ProxyPoolResolver) RecordHandshakeSuccess(host, port, scope string, ip 
 	}
 	dp := p.getOrCreateDomainLocked(domain)
 	if !inStatic {
-		p.mergeIPsLocked(dp, []netip.Addr{ip}, now)
+		p.mergeIPsLocked(dp, []netip.Addr{normIP}, now)
 	}
 	ts := dp.getOrCreateTarget(port, scope, nil)
-	h := ts.getOrCreateHealth(ip)
+	h := ts.getOrCreateHealth(normIP)
 	h.handshakeFailCount = 0
 	h.hsHardFails = 0
 	h.handshakeCooldownUntil = time.Time{}
@@ -1101,22 +1106,10 @@ func (p *ProxyPoolResolver) RecordHandshakeSuccess(host, port, scope string, ip 
 // reset/wsarecv) without locking them into cooldown, escalating hard errors or repeated
 // failures with exponential backoff, and preserving at least one uncooled survivor.
 func (p *ProxyPoolResolver) RecordHandshakeFailure(host, port, scope string, ip netip.Addr, dialedAt time.Time, err error) {
-	if p == nil || !p.cfg.Enable || p.Closed() {
+	domain, normIP, inStatic, ok := p.prepareTargetRecord(host, ip)
+	if !ok {
 		return
 	}
-	if _, isIP := parseLiteralIP(host); isIP {
-		return
-	}
-	ip = ip.Unmap()
-	if !isUsablePoolIP(ip) {
-		return
-	}
-	domain := normalizeDomain(host)
-	if domain == "" {
-		return
-	}
-
-	_, inStatic := searchStaticHosts(host, domain)
 	hard := isHardHandshakeError(err)
 	now := time.Now()
 
@@ -1127,7 +1120,7 @@ func (p *ProxyPoolResolver) RecordHandshakeFailure(host, port, scope string, ip 
 	}
 	dp := p.getOrCreateDomainLocked(domain)
 	ts := dp.getOrCreateTarget(port, scope, nil)
-	h := ts.getOrCreateHealth(ip)
+	h := ts.getOrCreateHealth(normIP)
 
 	if !h.lastHandshakeFail.IsZero() && !dialedAt.IsZero() && dialedAt.Before(h.lastHandshakeFail) {
 		h.probed = true
@@ -1144,23 +1137,14 @@ func (p *ProxyPoolResolver) RecordHandshakeFailure(host, port, scope string, ip 
 			rem = 0
 		}
 		failCount := h.handshakeFailCount
-		noHealthy := !hasHealthyTargetIPLocked(dp, ts, now)
-		var survivor netip.Addr
-		var relieved bool
-		if noHealthy {
-			survivor, relieved = p.ensureSurvivorLocked(dp, ts, now)
-			if !inStatic {
-				dp.refreshProbeAll = true
-				p.startSampleLocked(dp)
-			}
-		}
+		survivor, relieved := p.relieveIfNoHealthyLocked(dp, ts, inStatic, now)
 		p.mu.Unlock()
 
-		if relieved && survivor == ip {
+		if relieved && survivor == normIP {
 			rem = 0
 		}
 		log.Debugln("[ProxyIPPool] %s IP %s handshake failed (coalesced): %v (hs_fail=%d, cooldown=%s)",
-			formatTargetLabel(domain, port, scope), ip, err, failCount, formatDuration(rem))
+			formatTargetLabel(domain, port, scope), normIP, err, failCount, formatDuration(rem))
 		return
 	}
 
@@ -1175,36 +1159,10 @@ func (p *ProxyPoolResolver) RecordHandshakeFailure(host, port, scope string, ip 
 		h.handshakeCooldownUntil = now.Add(cooldown)
 	}
 	failCount := h.handshakeFailCount
-
-	noHealthy := !hasHealthyTargetIPLocked(dp, ts, now)
-	var survivor netip.Addr
-	var relieved bool
-	if noHealthy {
-		survivor, relieved = p.ensureSurvivorLocked(dp, ts, now)
-		if !inStatic {
-			dp.refreshProbeAll = true
-			p.startSampleLocked(dp)
-		}
-	}
+	survivor, relieved := p.relieveIfNoHealthyLocked(dp, ts, inStatic, now)
 	p.mu.Unlock()
 
-	if relieved && survivor == ip {
-		cooldown = 0
-	}
-	switch {
-	case relieved && survivor == ip:
-		log.Infoln("[ProxyIPPool] %s IP %s handshake failed: %v (hs_fail=%d, cooldown=0s, survivor kept)",
-			formatTargetLabel(domain, port, scope), ip, err, failCount)
-	case relieved:
-		log.Infoln("[ProxyIPPool] %s IP %s handshake failed: %v (hs_fail=%d, cooldown=%s, kept survivor %s)",
-			formatTargetLabel(domain, port, scope), ip, err, failCount, formatDuration(cooldown), survivor)
-	case cooldown == 0:
-		log.Infoln("[ProxyIPPool] %s IP %s handshake failed: %v (transient hs_fail=%d, degraded only)",
-			formatTargetLabel(domain, port, scope), ip, err, failCount)
-	default:
-		log.Infoln("[ProxyIPPool] %s IP %s handshake failed: %v (hs_fail=%d, cooldown=%s)",
-			formatTargetLabel(domain, port, scope), ip, err, failCount, formatDuration(cooldown))
-	}
+	logPoolFailure("handshake", formatTargetLabel(domain, port, scope), normIP, err, failCount, cooldown, survivor, relieved)
 }
 
 // TriggerRefresh initiates a background multi-sample DNS refresh and active TCP probe

@@ -168,8 +168,57 @@ func TestDoHCloseUnblocksWarmupWaiters(t *testing.T) {
 	require.NoError(t, doh.Close())
 
 	select {
-	case <-done:
+	case exErr := <-done:
+		require.ErrorIs(t, exErr, net.ErrClosed)
 	case <-time.After(time.Second):
 		t.Fatal("Close() did not unblock warmup waiter")
+	}
+}
+
+func TestDoHWarmupFollowerSwitchesToReplacementClient(t *testing.T) {
+	srv := newTestDoHServer(t)
+
+	doh := newDoHClient(srv.URL+"/dns-query", nil, false, map[string]string{
+		"skip-cert-verify": "true",
+	}, nil, "").(*dnsOverHTTPS)
+	defer doh.Close()
+
+	stale, _, err := doh.getClient(context.Background())
+	require.NoError(t, err)
+	require.True(t, stale.warmup)
+
+	// Simulate leader in flight on stale entry while follower waits on stale.ready.
+	require.True(t, stale.started.CompareAndSwap(false, true))
+
+	done := make(chan error, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		m := new(D.Msg)
+		m.SetQuestion(D.Fqdn("handoff.example.com"), D.TypeA)
+		resp, exErr := doh.exchangeHTTPS(ctx, stale, m)
+		if exErr != nil {
+			done <- exErr
+			return
+		}
+		if resp == nil || len(resp.Answer) != 1 {
+			done <- errors.New("expected non-empty DNS answer")
+			return
+		}
+		done <- nil
+	}()
+
+	time.Sleep(15 * time.Millisecond)
+	// Leader fails and replaces stale entry via resetClient; waiting follower must
+	// transparently switch to the new client and succeed instead of hitting the closed transport.
+	replacement, err := doh.resetClient(context.Background(), stale, errors.New("transient leader failure"))
+	require.NoError(t, err)
+	require.NotSame(t, stale, replacement)
+
+	select {
+	case exErr := <-done:
+		require.NoError(t, exErr)
+	case <-time.After(5 * time.Second):
+		t.Fatal("follower did not complete via replacement client")
 	}
 }
