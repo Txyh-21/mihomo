@@ -14,6 +14,7 @@ import (
 	"time"
 
 	N "github.com/metacubex/mihomo/common/net"
+	"github.com/metacubex/mihomo/common/singleflight"
 	"github.com/metacubex/mihomo/log"
 
 	"github.com/miekg/dns"
@@ -332,8 +333,9 @@ type ProxyPoolResolver struct {
 	domains    map[string]*domainPool
 	proxyHosts map[string]struct{}
 
-	sampleSem chan struct{}
-	probeSem  chan struct{}
+	sampleSem   chan struct{}
+	probeSem    chan struct{}
+	lookupGroup singleflight.Group[[]netip.Addr]
 
 	wg sync.WaitGroup
 }
@@ -553,6 +555,7 @@ func (p *ProxyPoolResolver) ClearCache() {
 	p.mu.Lock()
 	p.domains = make(map[string]*domainPool)
 	p.mu.Unlock()
+	p.lookupGroup.Reset()
 	if p.base != nil {
 		p.base.ClearCache()
 	}
@@ -674,16 +677,52 @@ func (p *ProxyPoolResolver) lookupWithFamily(ctx context.Context, host string, f
 		return ips, nil
 	}
 
+	now := time.Now()
+	p.mu.Lock()
+	if dp := p.domains[domain]; dp != nil {
+		p.evictStaleAndExcessLocked(dp, now)
+		candidates := collectDomainIPsLocked(dp, family)
+		if len(candidates) > 0 {
+			ranked, allUnhealthy := p.rankAggregateIPs(dp, candidates, now)
+			if !allUnhealthy && len(ranked) > 0 && (dp.sampled || family != lookupFamilyAny || DisableIPv6) {
+				if p.shouldSampleLocked(dp, now) {
+					p.startSampleLocked(dp)
+				}
+				p.mu.Unlock()
+				return ranked, nil
+			}
+		}
+	}
+	p.mu.Unlock()
+
 	var baseIPs []netip.Addr
 	var baseErr error
 	if base := p.baseResolver(); base != nil {
-		baseIPs, baseErr = lookupFromBase(ctx, base, host, family)
+		if p.Closed() {
+			baseIPs, baseErr = lookupFromBase(ctx, base, host, family)
+		} else {
+			ch := p.lookupGroup.DoChan(lookupFlightKey(domain, family), func() ([]netip.Addr, error) {
+				qCtx, cancel := context.WithTimeout(p.ctx, DefaultDNSTimeout)
+				defer cancel()
+				ips, err := lookupFromBase(qCtx, base, host, family)
+				if err != nil {
+					return nil, err
+				}
+				return sanitizeIPs(ips), nil
+			})
+			select {
+			case res := <-ch:
+				baseIPs, baseErr = res.Val, res.Err
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
 	} else {
 		baseErr = ErrIPNotFound
 	}
 
 	validBaseIPs := sanitizeIPs(baseIPs)
-	now := time.Now()
+	now = time.Now()
 
 	p.mu.Lock()
 	dp := p.getOrCreateDomainLocked(domain)
@@ -712,6 +751,17 @@ func (p *ProxyPoolResolver) lookupWithFamily(ctx context.Context, host string, f
 		return nil, baseErr
 	}
 	return nil, ErrIPNotFound
+}
+
+func lookupFlightKey(domain string, family lookupFamily) string {
+	switch family {
+	case lookupFamilyV4:
+		return domain + "|v4"
+	case lookupFamilyV6:
+		return domain + "|v6"
+	default:
+		return domain + "|any"
+	}
 }
 
 // SelectCandidates merges resolvedIPs into the domain pool (unless host is in static DefaultHosts),

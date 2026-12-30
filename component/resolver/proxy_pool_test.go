@@ -1832,4 +1832,121 @@ func TestProxyPoolGlobalConcurrencyCaps(t *testing.T) {
 	require.Greater(t, int(probePeak.Load()), 0)
 }
 
+func TestProxyPoolWarmFastPathSkipsBaseLookupAndTriggersResample(t *testing.T) {
+	ip1 := netip.MustParseAddr("10.100.0.1")
+	ip2 := netip.MustParseAddr("10.100.0.2")
 
+	base := &fakeUncachedResolver{
+		valid:       true,
+		cachedIPs:   []netip.Addr{ip1},
+		rotatingIPs: [][]netip.Addr{{ip2}},
+	}
+	cfg := DefaultProxyIPPoolConfig()
+	cfg.SampleCount = 1
+	cfg.SampleInterval = time.Millisecond
+	cfg.IPTTL = 10 * time.Minute
+
+	oldPool := NewProxyPoolResolver(base, cfg)
+	oldPool.RecordDialSuccess("warm-fast.example.com", "443", "", ip1, 10*time.Millisecond)
+	oldPool.RecordDialSuccess("warm-fast.example.com", "443", "", ip2, 30*time.Millisecond)
+	oldPool.mu.Lock()
+	oldDP := oldPool.domains["warm-fast.example.com"]
+	oldDP.sampled = true
+	oldDP.lastSample = time.Now()
+	oldDP.targets[targetKey{port: "443"}].lastProbe = time.Now()
+	oldPool.mu.Unlock()
+	oldPool.Close()
+
+	newPool := NewProxyPoolResolver(base, cfg)
+	defer func() {
+		newPool.Close()
+		newPool.waitBackground()
+	}()
+	newPool.PatchFrom(oldPool)
+
+	// Warm sampled pool carried over by PatchFrom must serve LookupIP/LookupIPv4
+	// with zero base DNS lookups.
+	ips, err := newPool.LookupIP(context.Background(), "warm-fast.example.com")
+	require.NoError(t, err)
+	require.Equal(t, []netip.Addr{ip1, ip2}, ips)
+
+	ips4, err := newPool.LookupIPv4(context.Background(), "warm-fast.example.com")
+	require.NoError(t, err)
+	require.Equal(t, []netip.Addr{ip1, ip2}, ips4)
+	require.Zero(t, base.cachedCalls.Load())
+	require.Zero(t, base.uncachedCalls.Load())
+
+	// Once lastSample ages past proxyPoolResampleInterval, foreground lookup must
+	// still return immediately without blocking on base DNS while kicking off one
+	// background uncached resample.
+	newPool.mu.Lock()
+	newPool.domains["warm-fast.example.com"].lastSample = time.Now().Add(-proxyPoolResampleInterval - time.Second)
+	newPool.mu.Unlock()
+
+	ips, err = newPool.LookupIP(context.Background(), "warm-fast.example.com")
+	require.NoError(t, err)
+	require.Equal(t, []netip.Addr{ip1, ip2}, ips)
+	newPool.waitBackground()
+
+	require.Zero(t, base.cachedCalls.Load())
+	require.Greater(t, base.uncachedCalls.Load(), int64(0))
+}
+
+type slowCountingResolver struct {
+	fakeUncachedResolver
+	calls atomic.Int32
+}
+
+func (r *slowCountingResolver) LookupIP(ctx context.Context, host string) ([]netip.Addr, error) {
+	r.calls.Add(1)
+	select {
+	case <-time.After(30 * time.Millisecond):
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	return []netip.Addr{netip.MustParseAddr("10.101.0.1")}, nil
+}
+
+func (r *slowCountingResolver) LookupIPv4(ctx context.Context, host string) ([]netip.Addr, error) {
+	return r.LookupIP(ctx, host)
+}
+
+func TestProxyPoolLookupSingleflightCoalescesConcurrentColdMisses(t *testing.T) {
+	base := &slowCountingResolver{
+		fakeUncachedResolver: fakeUncachedResolver{valid: true},
+	}
+	cfg := DefaultProxyIPPoolConfig()
+	cfg.SampleCount = 1
+	cfg.SampleInterval = time.Millisecond
+
+	pool := NewProxyPoolResolver(base, cfg)
+	defer func() {
+		pool.Close()
+		pool.waitBackground()
+	}()
+
+	const n = 12
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	errs := make([]error, n)
+	results := make([][]netip.Addr, n)
+
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			results[idx], errs[idx] = pool.LookupIP(context.Background(), "cold-burst.example.com")
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	pool.waitBackground()
+
+	expected := netip.MustParseAddr("10.101.0.1")
+	for i := 0; i < n; i++ {
+		require.NoErrorf(t, errs[i], "caller %d failed", i)
+		require.Equal(t, []netip.Addr{expected}, results[i])
+	}
+	require.Equal(t, int32(1), base.calls.Load(), "concurrent cold lookups for the same (domain, family) must coalesce to a single base DNS call")
+}
