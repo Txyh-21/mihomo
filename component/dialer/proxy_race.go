@@ -216,7 +216,7 @@ func raceIPs(
 			_ = conn.Close()
 		}
 		if shouldPenalizeDialError(ctx, err) {
-			pool.RecordDialFailure(host, port, scope, ip)
+			pool.RecordDialFailureWithErr(host, port, scope, ip, err)
 		}
 		return nil, false, []error{err}
 	}
@@ -270,7 +270,7 @@ func raceIPs(
 					_ = res.conn.Close()
 				}
 				if shouldPenalizeDialError(ctx, res.err) {
-					pool.RecordDialFailure(host, port, scope, res.ip)
+					pool.RecordDialFailureWithErr(host, port, scope, res.ip, res.err)
 				}
 				errs = append(errs, res.err)
 				if ctx.Err() != nil {
@@ -309,7 +309,7 @@ func raceIPs(
 				_ = res.conn.Close()
 			}
 			if shouldPenalizeDialError(ctx, res.err) {
-				pool.RecordDialFailure(host, port, scope, res.ip)
+				pool.RecordDialFailureWithErr(host, port, scope, res.ip, res.err)
 			}
 			errs = append(errs, res.err)
 			if ctx.Err() != nil {

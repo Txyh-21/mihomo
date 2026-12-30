@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -549,14 +550,10 @@ func TestAllCooledDownFallbackAndAutoRefresh(t *testing.T) {
 	// Zero healthy IPs remained after RecordDialFailure, so auto-refresh must have triggered.
 	require.Greater(t, base.uncachedCalls.Load(), samplesBefore, "expected RecordDialFailure to trigger background refresh when all IPs are unhealthy")
 
-	samplesBeforeFallback := base.uncachedCalls.Load()
-
-	// SelectCandidates must fall back to returning ALL candidates sorted by (failCount ASC, cooldownUntil ASC)
-	// AND trigger background refresh.
+	// Survivor protection keeps the least-bad IP (ip2) uncooled in Tier 2 while ip1 stays cooled down.
 	fallback := pool.SelectCandidates("tcp", "fallback.example.com", "443", "", nil, probeFn)
-	require.Equal(t, []netip.Addr{ip2, ip1}, fallback)
+	require.Equal(t, []netip.Addr{ip2}, fallback)
 	pool.waitBackground()
-	require.Greater(t, base.uncachedCalls.Load(), samplesBeforeFallback, "expected all-unhealthy SelectCandidates fallback to trigger refresh")
 
 	// Simulate self-healing: DNS rotates to healthy ip3 on refresh.
 	allowIP3.Store(true)
@@ -1027,9 +1024,9 @@ func TestHandshakeFailureIsolationFromTCPDialAndProbe(t *testing.T) {
 	require.Equal(t, []netip.Addr{ipBad, ipGood}, primary)
 	require.Empty(t, backup)
 
-	// Record a wire-level REALITY/TLS handshake failure on ipBad.
+	// Record a hard wire-level REALITY/TLS handshake failure on ipBad.
 	t0 := time.Now()
-	pool.RecordHandshakeFailure("hs-iso.example.com", "10002", "", ipBad, t0.Add(-5*time.Millisecond), errors.New("wsarecv: An established connection was aborted"))
+	pool.RecordHandshakeFailure("hs-iso.example.com", "10002", "", ipBad, t0.Add(-5*time.Millisecond), errors.New("REALITY authentication failed"))
 
 	// ipBad must immediately be excluded from SelectCandidateWaves, SelectCandidates, and LookupIPv4.
 	primary, backup = pool.SelectCandidateWaves("tcp", "hs-iso.example.com", "10002", "", nil, probeFn)
@@ -1140,61 +1137,85 @@ func TestHandshakeFailureBurstCoalescingAndEscalation(t *testing.T) {
 	pool.mu.RLock()
 	h := pool.domains["coalesce.example.com"].targets[targetKey{port: "443"}].health[ipBad]
 	require.Equal(t, 1, h.handshakeFailCount)
-	cd1 := h.handshakeCooldownUntil.Sub(t1)
+	require.Equal(t, 0, h.hsHardFails)
+	require.True(t, h.handshakeCooldownUntil.IsZero(), "single transient EOF must not enter hard cooldown")
 	firstFailAt := h.lastHandshakeFail
 	pool.mu.RUnlock()
-	require.InDelta(t, float64(200*time.Millisecond), float64(cd1), float64(60*time.Millisecond))
+	require.False(t, firstFailAt.Before(t1))
 
-	// In-flight dialed2 & dialed3 (both dialed before firstFailAt) must coalesce and keep hs_fail=1.
+	// In-flight dialed2 & dialed3 (both dialed before firstFailAt) must coalesce and keep hs_fail=1 without cooldown.
 	pool.RecordHandshakeFailure("coalesce.example.com", "443", "", ipBad, dialed2, io.EOF)
 	pool.RecordHandshakeFailure("coalesce.example.com", "443", "", ipBad, dialed3, io.ErrUnexpectedEOF)
 
 	pool.mu.RLock()
 	require.Equal(t, 1, h.handshakeFailCount, "concurrent in-flight failures must coalesce at hs_fail=1")
+	require.Equal(t, 0, h.hsHardFails)
+	require.True(t, h.handshakeCooldownUntil.IsZero())
 	require.Equal(t, firstFailAt, h.lastHandshakeFail)
 	pool.mu.RUnlock()
 
-	// If a late coalesced failure arrives after hard cooldown already expired, keep hs_fail=1
-	// while ensuring handshakeCooldownUntil is extended to at least now + BaseCooldown.
-	pool.mu.Lock()
-	h.handshakeCooldownUntil = time.Now().Add(-10 * time.Millisecond)
-	pool.mu.Unlock()
-
+	// A late coalesced transient failure still stays soft-demoted (no hard cooldown escalation).
 	tLate := time.Now()
 	pool.RecordHandshakeFailure("coalesce.example.com", "443", "", ipBad, dialed2, context.DeadlineExceeded)
 	pool.mu.RLock()
 	require.Equal(t, 1, h.handshakeFailCount)
-	cdLate := h.handshakeCooldownUntil.Sub(tLate)
+	require.Equal(t, 0, h.hsHardFails)
+	require.True(t, h.handshakeCooldownUntil.IsZero())
 	pool.mu.RUnlock()
-	require.InDelta(t, float64(200*time.Millisecond), float64(cdLate), float64(60*time.Millisecond))
+	_ = tLate
 
-	// A new connection dialed AFTER firstFailAt must escalate to hs_fail=2 (2 * BaseCooldown = 400ms).
+	// A new connection dialed AFTER firstFailAt failing with a hard error escalates to hs_fail=2, hsHardFails=1 (BaseCooldown = 200ms).
 	dialedAfter := firstFailAt.Add(1 * time.Millisecond)
 	t2 := time.Now()
 	pool.RecordHandshakeFailure("coalesce.example.com", "443", "", ipBad, dialedAfter, errors.New("REALITY authentication failed"))
 
 	pool.mu.RLock()
 	require.Equal(t, 2, h.handshakeFailCount)
+	require.Equal(t, 1, h.hsHardFails)
 	cd2 := h.handshakeCooldownUntil.Sub(t2)
 	secondFailAt := h.lastHandshakeFail
 	pool.mu.RUnlock()
-	require.InDelta(t, float64(400*time.Millisecond), float64(cd2), float64(60*time.Millisecond))
+	require.InDelta(t, float64(200*time.Millisecond), float64(cd2), float64(60*time.Millisecond))
 
-	// A 3rd non-coalesced failure (dialed after secondFailAt) escalates to hs_fail=3, capped at MaxCooldown (500ms).
+	// A late coalesced failure after hard cooldown expired re-arms BaseCooldown without bumping hsHardFails.
+	pool.mu.Lock()
+	h.handshakeCooldownUntil = time.Now().Add(-10 * time.Millisecond)
+	pool.mu.Unlock()
+	tReArm := time.Now()
+	pool.RecordHandshakeFailure("coalesce.example.com", "443", "", ipBad, dialed2, context.DeadlineExceeded)
+	pool.mu.RLock()
+	reArmFailCount := h.handshakeFailCount
+	reArmHardFails := h.hsHardFails
+	cdReArm := h.handshakeCooldownUntil.Sub(tReArm)
+	pool.mu.RUnlock()
+	require.Equal(t, 2, reArmFailCount)
+	require.Equal(t, 1, reArmHardFails)
+	require.InDelta(t, float64(200*time.Millisecond), float64(cdReArm), float64(60*time.Millisecond))
+
+	// A 3rd non-coalesced failure (dialed after secondFailAt) escalates to hs_fail=3, hsHardFails=2 (2 * BaseCooldown = 400ms).
 	t3 := time.Now()
 	pool.RecordHandshakeFailure("coalesce.example.com", "443", "", ipBad, secondFailAt.Add(1*time.Millisecond), io.EOF)
 
 	pool.mu.RLock()
-	require.Equal(t, 3, h.handshakeFailCount)
+	fc3 := h.handshakeFailCount
+	hf3 := h.hsHardFails
 	cd3 := h.handshakeCooldownUntil.Sub(t3)
 	pool.mu.RUnlock()
-	require.InDelta(t, float64(500*time.Millisecond), float64(cd3), float64(60*time.Millisecond))
+	require.Equal(t, 3, fc3)
+	require.Equal(t, 2, hf3)
+	require.InDelta(t, float64(400*time.Millisecond), float64(cd3), float64(60*time.Millisecond))
 
-	// Zero dialedAt does not coalesce and escalates normally.
+	// Zero dialedAt does not coalesce and escalates normally to MaxCooldown (500ms).
+	t4 := time.Now()
 	pool.RecordHandshakeFailure("coalesce.example.com", "443", "", ipBad, time.Time{}, io.EOF)
 	pool.mu.RLock()
-	require.Equal(t, 4, h.handshakeFailCount)
+	fc4 := h.handshakeFailCount
+	hf4 := h.hsHardFails
+	cd4 := h.handshakeCooldownUntil.Sub(t4)
 	pool.mu.RUnlock()
+	require.Equal(t, 4, fc4)
+	require.Equal(t, 3, hf4)
+	require.InDelta(t, float64(500*time.Millisecond), float64(cd4), float64(60*time.Millisecond))
 }
 
 func TestHandshakeSuccessClearsPenaltyAndRestoresTier0(t *testing.T) {
@@ -1374,6 +1395,7 @@ func TestSelectCandidateWavesSeparationPromotionProbationAndEviction(t *testing.
 		probed:                 true,
 		ewmaRTT:                5 * time.Millisecond,
 		handshakeFailCount:     1,
+		hsHardFails:            1,
 		handshakeCooldownUntil: now3.Add(-500 * time.Millisecond), // > MaxCooldown (400ms) ago
 		lastHandshakeFail:      now3.Add(-600 * time.Millisecond),
 	}
@@ -1392,7 +1414,7 @@ func TestSelectCandidateWavesSeparationPromotionProbationAndEviction(t *testing.
 	require.Equal(t, []netip.Addr{ipClean, ipUnprobed}, primary)
 	require.Equal(t, []netip.Addr{ipLossy, ipHsDegraded}, backup)
 
-	// Failing handshake again during probation escalates handshakeFailCount from 1 -> 2 (2 * BaseCooldown = 200ms).
+	// Failing handshake again during probation escalates handshakeFailCount from 1 -> 2 and hsHardFails 1 -> 2 (2 * BaseCooldown = 200ms).
 	pool.mu.Lock()
 	ts.health[ipHsDegraded].lastLossRate = 0
 	pool.mu.Unlock()
@@ -1401,6 +1423,7 @@ func TestSelectCandidateWavesSeparationPromotionProbationAndEviction(t *testing.
 	pool.RecordHandshakeFailure("waves.example.com", "443", "", ipHsDegraded, tProbFail, io.EOF)
 	pool.mu.RLock()
 	require.Equal(t, 2, ts.health[ipHsDegraded].handshakeFailCount)
+	require.Equal(t, 2, ts.health[ipHsDegraded].hsHardFails)
 	cdProb := ts.health[ipHsDegraded].handshakeCooldownUntil.Sub(tProbFail)
 	pool.mu.RUnlock()
 	require.InDelta(t, float64(200*time.Millisecond), float64(cdProb), float64(60*time.Millisecond))
@@ -1424,7 +1447,7 @@ func TestSelectCandidateWavesSeparationPromotionProbationAndEviction(t *testing.
 	evictPool.RecordDialSuccess("hs-evict.example.com", "443", "", e1, 5*time.Millisecond)
 	evictPool.RecordDialSuccess("hs-evict.example.com", "443", "", e2, 15*time.Millisecond)
 	evictPool.RecordDialSuccess("hs-evict.example.com", "443", "", e3, 25*time.Millisecond)
-	evictPool.RecordHandshakeFailure("hs-evict.example.com", "443", "", e1, time.Time{}, io.EOF)
+	evictPool.RecordHandshakeFailure("hs-evict.example.com", "443", "", e1, time.Time{}, errors.New("REALITY authentication failed"))
 
 	evictPool.mu.Lock()
 	evictDP := evictPool.getOrCreateDomainLocked("hs-evict.example.com")
@@ -1634,7 +1657,13 @@ func TestTrackProxyConnAndReportProxyHandshakeResult(t *testing.T) {
 			pool.mu.RUnlock()
 			require.NotNil(t, h)
 			require.Equal(t, 1, h.handshakeFailCount)
-			require.True(t, time.Now().Before(h.handshakeCooldownUntil))
+			if isHardHandshakeError(tc.err) {
+				require.Equal(t, 1, h.hsHardFails)
+				require.True(t, time.Now().Before(h.handshakeCooldownUntil))
+			} else {
+				require.Equal(t, 0, h.hsHardFails)
+				require.True(t, h.handshakeCooldownUntil.IsZero())
+			}
 		})
 	}
 
@@ -1949,4 +1978,187 @@ func TestProxyPoolLookupSingleflightCoalescesConcurrentColdMisses(t *testing.T) 
 		require.Equal(t, []netip.Addr{expected}, results[i])
 	}
 	require.Equal(t, int32(1), base.calls.Load(), "concurrent cold lookups for the same (domain, family) must coalesce to a single base DNS call")
+}
+
+func TestTransientHandshakeFailureSoftDemotesThenEscalates(t *testing.T) {
+	ip1 := netip.MustParseAddr("10.110.0.1")
+	ip2 := netip.MustParseAddr("10.110.0.2")
+
+	cfg := DefaultProxyIPPoolConfig()
+	cfg.SampleCount = 1
+	cfg.BaseCooldown = 200 * time.Millisecond
+	cfg.MaxCooldown = 500 * time.Millisecond
+
+	pool := NewProxyPoolResolver(nil, cfg)
+	defer func() {
+		pool.Close()
+		pool.waitBackground()
+	}()
+
+	pool.RecordDialSuccess("jitter.example.com", "443", "", ip1, 10*time.Millisecond)
+	pool.RecordDialSuccess("jitter.example.com", "443", "", ip2, 30*time.Millisecond)
+	pool.mu.Lock()
+	dp := pool.domains["jitter.example.com"]
+	dp.sampled = true
+	dp.lastSample = time.Now()
+	dp.targets[targetKey{port: "443"}].lastProbe = time.Now()
+	pool.mu.Unlock()
+
+	// Single tls: first record jitter must soft-demote ip1 to backup without hard cooldown.
+	t1 := time.Now()
+	pool.RecordHandshakeFailure("jitter.example.com", "443", "", ip1, t1.Add(-5*time.Millisecond), errors.New("tls: first record does not look like a TLS handshake"))
+
+	primary, backup := pool.SelectCandidateWaves("tcp", "jitter.example.com", "443", "", nil, nil)
+	require.Equal(t, []netip.Addr{ip2}, primary)
+	require.Equal(t, []netip.Addr{ip1}, backup)
+
+	pool.mu.RLock()
+	h1 := dp.targets[targetKey{port: "443"}].health[ip1]
+	require.Equal(t, 1, h1.handshakeFailCount)
+	require.Equal(t, 0, h1.hsHardFails)
+	require.True(t, h1.handshakeCooldownUntil.IsZero())
+	summary := pool.buildProbeSummaryLocked(dp, dp.targets[targetKey{port: "443"}], time.Now())
+	pool.mu.RUnlock()
+	require.Contains(t, summary, "healthy=[")
+	require.Contains(t, summary, "10.110.0.1(")
+	require.Contains(t, summary, "hs_fail=1)")
+	require.NotContains(t, summary, "cd=")
+
+	// After penalty window decays, single transient failure graduates back to Tier 1 probation.
+	pool.mu.Lock()
+	h1.lastHandshakeFail = time.Now().Add(-cfg.MaxCooldown - 50*time.Millisecond)
+	pool.mu.Unlock()
+	primary, backup = pool.SelectCandidateWaves("tcp", "jitter.example.com", "443", "", nil, nil)
+	require.Equal(t, []netip.Addr{ip2, ip1}, primary)
+	require.Empty(t, backup)
+
+	// Second non-coalesced transient failure escalates into hard cooldown (BaseCooldown).
+	t2 := time.Now()
+	pool.RecordHandshakeFailure("jitter.example.com", "443", "", ip1, t2, io.EOF)
+	pool.mu.RLock()
+	require.Equal(t, 2, h1.handshakeFailCount)
+	require.Equal(t, 1, h1.hsHardFails)
+	cd := h1.handshakeCooldownUntil.Sub(t2)
+	pool.mu.RUnlock()
+	require.InDelta(t, float64(cfg.BaseCooldown), float64(cd), float64(60*time.Millisecond))
+
+	primary, backup = pool.SelectCandidateWaves("tcp", "jitter.example.com", "443", "", nil, nil)
+	require.Equal(t, []netip.Addr{ip2}, primary)
+	require.Empty(t, backup)
+
+	// Success clears all counters and restores ip1 to Tier 0 (ahead of ip2 by RTT).
+	pool.RecordHandshakeSuccess("jitter.example.com", "443", "", ip1)
+	primary, backup = pool.SelectCandidateWaves("tcp", "jitter.example.com", "443", "", nil, nil)
+	require.Equal(t, []netip.Addr{ip1, ip2}, primary)
+	require.Empty(t, backup)
+}
+
+func TestHardDialAndHandshakeErrorsCooldownImmediately(t *testing.T) {
+	ip1 := netip.MustParseAddr("10.111.0.1")
+	ip2 := netip.MustParseAddr("10.111.0.2")
+
+	cfg := DefaultProxyIPPoolConfig()
+	cfg.SampleCount = 1
+	cfg.BaseCooldown = 200 * time.Millisecond
+	cfg.MaxCooldown = 500 * time.Millisecond
+
+	pool := NewProxyPoolResolver(nil, cfg)
+	defer func() {
+		pool.Close()
+		pool.waitBackground()
+	}()
+
+	pool.RecordDialSuccess("hard.example.com", "443", "", ip1, 10*time.Millisecond)
+	pool.RecordDialSuccess("hard.example.com", "443", "", ip2, 30*time.Millisecond)
+
+	// Transient dial timeout only soft-demotes on strike 1 (no hard cooldown).
+	pool.RecordDialFailureWithErr("hard.example.com", "443", "", ip1, context.DeadlineExceeded)
+	pool.mu.RLock()
+	h1 := pool.domains["hard.example.com"].targets[targetKey{port: "443"}].health[ip1]
+	require.Equal(t, 1, h1.failCount)
+	require.Equal(t, 0, h1.tcpHardFails)
+	require.True(t, h1.cooldownUntil.IsZero())
+	pool.mu.RUnlock()
+
+	// Hard connection refused enters BaseCooldown immediately even on a fresh IP.
+	ip3 := netip.MustParseAddr("10.111.0.3")
+	pool.RecordDialSuccess("hard.example.com", "443", "", ip3, 5*time.Millisecond)
+	tRefused := time.Now()
+	pool.RecordDialFailureWithErr("hard.example.com", "443", "", ip3, syscall.ECONNREFUSED)
+	pool.mu.RLock()
+	h3 := pool.domains["hard.example.com"].targets[targetKey{port: "443"}].health[ip3]
+	require.Equal(t, 1, h3.failCount)
+	require.Equal(t, 1, h3.tcpHardFails)
+	cd3 := h3.cooldownUntil.Sub(tRefused)
+	pool.mu.RUnlock()
+	require.InDelta(t, float64(cfg.BaseCooldown), float64(cd3), float64(60*time.Millisecond))
+}
+
+func TestSingleIPAndAllUnhealthySurvivorProtection(t *testing.T) {
+	oldDisableIPv6 := DisableIPv6
+	DisableIPv6 = true
+	defer func() { DisableIPv6 = oldDisableIPv6 }()
+
+	// 1) Single-IP node (e.g. aws-jpv1): never locks into 30s/1m/2m healthy=[] even on hard errors.
+	solo := netip.MustParseAddr("10.112.0.1")
+	baseSolo := &fakeUncachedResolver{valid: true, cachedIPs: []netip.Addr{solo}}
+	cfg := DefaultProxyIPPoolConfig()
+	cfg.SampleCount = 1
+	cfg.SampleInterval = time.Millisecond
+	cfg.ProbeTimeout = 50 * time.Millisecond
+	cfg.BaseCooldown = 30 * time.Second
+	cfg.MaxCooldown = 2 * time.Minute
+
+	poolSolo := NewProxyPoolResolver(baseSolo, cfg)
+	defer func() {
+		poolSolo.Close()
+		poolSolo.waitBackground()
+	}()
+	poolSolo.RecordDialSuccess("aws-jpv1.example.com", "443", "", solo, 15*time.Millisecond)
+	poolSolo.mu.Lock()
+	poolSolo.domains["aws-jpv1.example.com"].targets[targetKey{port: "443"}].lastProbe = time.Now()
+	poolSolo.mu.Unlock()
+
+	poolSolo.RecordHandshakeFailure("aws-jpv1.example.com", "443", "", solo, time.Time{}, errors.New("tls: first record does not look like a TLS handshake"))
+	poolSolo.RecordHandshakeFailure("aws-jpv1.example.com", "443", "", solo, time.Time{}, errors.New("REALITY authentication failed"))
+	poolSolo.RecordDialFailureWithErr("aws-jpv1.example.com", "443", "", solo, syscall.ECONNREFUSED)
+	poolSolo.waitBackground()
+
+	poolSolo.mu.RLock()
+	hSolo := poolSolo.domains["aws-jpv1.example.com"].targets[targetKey{port: "443"}].health[solo]
+	require.True(t, hSolo.cooldownUntil.IsZero(), "single-IP survivor must not be locked in TCP cooldown")
+	require.True(t, hSolo.handshakeCooldownUntil.IsZero(), "single-IP survivor must not be locked in handshake cooldown")
+	require.Greater(t, baseSolo.uncachedCalls.Load(), int64(0), "all-cooled-down relief must trigger background refresh")
+	summarySolo := poolSolo.buildProbeSummaryLocked(poolSolo.domains["aws-jpv1.example.com"], poolSolo.domains["aws-jpv1.example.com"].targets[targetKey{port: "443"}], time.Now())
+	poolSolo.mu.RUnlock()
+	require.Contains(t, summarySolo, "healthy=[10.112.0.1(")
+	require.Contains(t, summarySolo, "unhealthy=[]")
+
+	// 2) Multi-IP pool (e.g. eb:4443): when the last IP fails hard, least-bad survivor is kept uncooled
+	// while worse IPs stay cooled down.
+	ipA := netip.MustParseAddr("10.113.0.1")
+	ipB := netip.MustParseAddr("10.113.0.2")
+	baseMulti := &fakeUncachedResolver{valid: true, cachedIPs: []netip.Addr{ipA, ipB}}
+	poolMulti := NewProxyPoolResolver(baseMulti, cfg)
+	defer func() {
+		poolMulti.Close()
+		poolMulti.waitBackground()
+	}()
+	poolMulti.RecordDialSuccess("eb.example.com", "4443", "", ipA, 15*time.Millisecond)
+	poolMulti.RecordDialSuccess("eb.example.com", "4443", "", ipB, 20*time.Millisecond)
+	poolMulti.mu.Lock()
+	poolMulti.domains["eb.example.com"].targets[targetKey{port: "4443"}].lastProbe = time.Now()
+	poolMulti.mu.Unlock()
+
+	poolMulti.RecordDialFailureWithErr("eb.example.com", "4443", "", ipA, syscall.ECONNREFUSED)
+	poolMulti.RecordDialFailureWithErr("eb.example.com", "4443", "", ipA, syscall.ECONNREFUSED) // ipA fail=2
+	poolMulti.RecordDialFailureWithErr("eb.example.com", "4443", "", ipB, syscall.ECONNREFUSED) // ipB fail=1 -> survivor
+	poolMulti.waitBackground()
+
+	poolMulti.mu.RLock()
+	tsMulti := poolMulti.domains["eb.example.com"].targets[targetKey{port: "4443"}]
+	require.True(t, time.Now().Before(tsMulti.health[ipA].cooldownUntil), "worse IP should remain cooled down")
+	require.True(t, tsMulti.health[ipB].cooldownUntil.IsZero(), "least-bad IP should be kept uncooled as survivor")
+	require.Greater(t, baseMulti.uncachedCalls.Load(), int64(0))
+	poolMulti.mu.RUnlock()
 }

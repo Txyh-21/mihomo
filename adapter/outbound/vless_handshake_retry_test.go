@@ -589,10 +589,10 @@ func TestVlessDialContextTransparentHandshakeFailover(t *testing.T) {
 		t.Fatalf("expected 1 handshake attempt on healthy IP B, got %d", healthyHandshakes.Load())
 	}
 
-	// IP A must now be in cooldown.
+	// IP A must now be soft-demoted to backup on first transient reset failure.
 	primary, backup := pool.SelectCandidateWaves("tcp", host, portStr, "", []netip.Addr{ipA, ipB}, probeFn)
-	if containsPoolAddr(primary, ipA) || containsPoolAddr(backup, ipA) {
-		t.Fatalf("expected IP A to be cooled down, got primary=%v backup=%v", primary, backup)
+	if containsPoolAddr(primary, ipA) || !containsPoolAddr(backup, ipA) {
+		t.Fatalf("expected IP A soft-demoted to backup, got primary=%v backup=%v", primary, backup)
 	}
 
 	// Second DialContext call goes straight to healthy IP B on the first try (1 dial call).
@@ -683,8 +683,8 @@ func TestVlessListenPacketContextTransparentHandshakeFailover(t *testing.T) {
 	}
 	waitUntilForCount(t, healthyHandshakes, 1, "healthy IP B handshakes")
 	primary, backup := pool.SelectCandidateWaves("tcp", host, portStr, "", []netip.Addr{ipA, ipB}, probeFn)
-	if containsPoolAddr(primary, ipA) || containsPoolAddr(backup, ipA) {
-		t.Fatalf("expected IP A cooled down after UDP failover, got primary=%v backup=%v", primary, backup)
+	if containsPoolAddr(primary, ipA) || !containsPoolAddr(backup, ipA) {
+		t.Fatalf("expected IP A soft-demoted to backup after UDP failover, got primary=%v backup=%v", primary, backup)
 	}
 }
 
@@ -1002,8 +1002,8 @@ func TestHttpAndSocks5TLSHandshakeFailureCoolsDownIP(t *testing.T) {
 			t.Fatalf("expected IP A to receive handshake, got %d", brokenCount.Load())
 		}
 		primary, backup := pool.SelectCandidateWaves("tcp", host, portStr, "", []netip.Addr{ipA, ipB}, probeFn)
-		if containsPoolAddr(primary, ipA) || containsPoolAddr(backup, ipA) {
-			t.Fatalf("expected IP A cooled down after HTTP TLS failure, got primary=%v backup=%v", primary, backup)
+		if containsPoolAddr(primary, ipA) || !containsPoolAddr(backup, ipA) {
+			t.Fatalf("expected IP A soft-demoted to backup after HTTP TLS failure, got primary=%v backup=%v", primary, backup)
 		}
 
 		c2, err := h.DialContext(ctx, meta)
@@ -1069,8 +1069,8 @@ func TestHttpAndSocks5TLSHandshakeFailureCoolsDownIP(t *testing.T) {
 			t.Fatalf("expected IP A to receive handshake, got %d", brokenCount.Load())
 		}
 		primary, backup := pool.SelectCandidateWaves("tcp", host, portStr, "", []netip.Addr{ipA, ipB}, probeFn)
-		if containsPoolAddr(primary, ipA) || containsPoolAddr(backup, ipA) {
-			t.Fatalf("expected IP A cooled down after SOCKS5 TLS failure, got primary=%v backup=%v", primary, backup)
+		if containsPoolAddr(primary, ipA) || !containsPoolAddr(backup, ipA) {
+			t.Fatalf("expected IP A soft-demoted to backup after SOCKS5 TLS failure, got primary=%v backup=%v", primary, backup)
 		}
 
 		c2, err := ss.DialContext(ctx, tcpMeta)
@@ -1126,8 +1126,8 @@ func TestHttpAndSocks5TLSHandshakeFailureCoolsDownIP(t *testing.T) {
 			t.Fatalf("expected IP C to receive handshake in ListenPacketContext, got %d", brokenCount2.Load())
 		}
 		primary2, backup2 := pool2.SelectCandidateWaves("tcp", udpHost, portStr, "", []netip.Addr{ipC, ipD}, probeFn2)
-		if containsPoolAddr(primary2, ipC) || containsPoolAddr(backup2, ipC) {
-			t.Fatalf("expected IP C cooled down after SOCKS5 ListenPacketContext TLS failure, got primary=%v backup=%v", primary2, backup2)
+		if containsPoolAddr(primary2, ipC) || !containsPoolAddr(backup2, ipC) {
+			t.Fatalf("expected IP C soft-demoted to backup after SOCKS5 ListenPacketContext TLS failure, got primary=%v backup=%v", primary2, backup2)
 		}
 	})
 }

@@ -502,10 +502,10 @@ func TestStreamTLSConnBrokenIPFailover(t *testing.T) {
 				t.Fatalf("expected broken IP A to receive handshake attempt")
 			}
 
-			// Verify IP A entered cooldown and primary candidates now only contain IP B.
+			// Verify IP A is soft-demoted to backup on first transient failure and primary only contains IP B.
 			primary, backup := pool.SelectCandidateWaves("tcp", host, port, "", []netip.Addr{ipA, ipB}, probeFn)
-			if containsAddr(primary, ipA) || containsAddr(backup, ipA) {
-				t.Fatalf("expected IP A to be cooled down, got primary=%v backup=%v", primary, backup)
+			if containsAddr(primary, ipA) || !containsAddr(backup, ipA) {
+				t.Fatalf("expected IP A to be soft-demoted to backup, got primary=%v backup=%v", primary, backup)
 			}
 			if !containsAddr(primary, ipB) {
 				t.Fatalf("expected IP B in primary candidates, got primary=%v backup=%v", primary, backup)
@@ -622,8 +622,8 @@ func TestStreamTLSConnMultiLayerUpstreamWrapper(t *testing.T) {
 	}
 
 	primary, backup := pool.SelectCandidateWaves("tcp", host, port, "", []netip.Addr{ipA, ipB}, probeFn)
-	if containsAddr(primary, ipA) || containsAddr(backup, ipA) {
-		t.Fatalf("expected IP A cooled down through wrappers, got primary=%v backup=%v", primary, backup)
+	if containsAddr(primary, ipA) || !containsAddr(backup, ipA) {
+		t.Fatalf("expected IP A soft-demoted to backup through wrappers, got primary=%v backup=%v", primary, backup)
 	}
 
 	rawConn2, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(host, port), dialOpts...)
@@ -875,8 +875,8 @@ func TestStreamWebsocketConnTLSFailureCoolsDownIP(t *testing.T) {
 			}
 
 			primary, backup := pool.SelectCandidateWaves("tcp", host, port, "", []netip.Addr{ipA, ipB}, probeFn)
-			if containsAddr(primary, ipA) || containsAddr(backup, ipA) {
-				t.Fatalf("expected IP A cooled down after WSS TLS failure, got primary=%v backup=%v", primary, backup)
+			if containsAddr(primary, ipA) || !containsAddr(backup, ipA) {
+				t.Fatalf("expected IP A soft-demoted to backup after WSS TLS failure, got primary=%v backup=%v", primary, backup)
 			}
 
 			rawConn2, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(host, port), dialOpts...)

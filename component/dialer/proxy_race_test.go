@@ -1007,11 +1007,11 @@ func TestProxyRaceDialerProxyRegisteredHostAndPerInterfaceScope(t *testing.T) {
 	}
 	_ = connEth.Close()
 
-	// Ethernet scope must now cool down badOnEthGoodOnWifi.
-	ethCandidates := pool.SelectCandidates("tcp", "node.airport.test", port, "Ethernet", []netip.Addr{badOnEthGoodOnWifi, alwaysGoodIP}, nil)
-	if len(ethCandidates) != 1 || ethCandidates[0] != alwaysGoodIP {
-		t.Fatalf("expected Ethernet scope to exclude %s, got %v", badOnEthGoodOnWifi, ethCandidates)
-	}
+	// Ethernet scope must demote badOnEthGoodOnWifi immediately and cool it down once probe completes.
+	waitUntil(t, time.Second, func() bool {
+		ethCandidates := pool.SelectCandidates("tcp", "node.airport.test", port, "Ethernet", []netip.Addr{badOnEthGoodOnWifi, alwaysGoodIP}, nil)
+		return len(ethCandidates) == 1 && ethCandidates[0] == alwaysGoodIP
+	}, "expected Ethernet scope to cool down badOnEthGoodOnWifi")
 
 	// 2) Wi-Fi scope ("WLAN") must NOT be poisoned by Ethernet's failure!
 	//    Dialing via WithInterface("WLAN") must still allow badOnEthGoodOnWifi to race and win!
@@ -1642,10 +1642,10 @@ func TestProxyRaceDialerProxyHandshakeFeedbackScopeIsolation(t *testing.T) {
 	}
 	_ = wrapped.Close()
 
-	// 2) WLAN scope must cool down badOnWlanIP and skip it on the next dial.
+	// 2) WLAN scope must soft-demote badOnWlanIP to backup on first EOF and prefer goodIP on the next dial.
 	primaryWlan, backupWlan := pool.SelectCandidateWaves("tcp", host, port, "WLAN", []netip.Addr{badOnWlanIP, goodIP}, nil)
-	if len(primaryWlan) != 1 || primaryWlan[0] != goodIP || len(backupWlan) != 0 {
-		t.Fatalf("expected WLAN scope primary=[%s] backup=[], got primary=%v backup=%v", goodIP, primaryWlan, backupWlan)
+	if len(primaryWlan) != 1 || primaryWlan[0] != goodIP || len(backupWlan) != 1 || backupWlan[0] != badOnWlanIP {
+		t.Fatalf("expected WLAN scope primary=[%s] backup=[%s], got primary=%v backup=%v", goodIP, badOnWlanIP, primaryWlan, backupWlan)
 	}
 
 	var wlanBadDialed atomic.Int32
@@ -1719,44 +1719,49 @@ func TestProxyRaceTrackProxyConnAllReturnPaths(t *testing.T) {
 	})
 
 	cases := []struct {
-		name    string
-		host    string
-		waveLen int
-		stagger time.Duration
-		hsErr   error
-		wantCD  bool
+		name           string
+		host           string
+		waveLen        int
+		stagger        time.Duration
+		hsErr          error
+		wantFailed     bool
+		wantHardCD     bool
+		wantSoftDemote bool
 	}{
 		{
-			name:    "SingleIP",
-			host:    "proxy.track-single.test",
-			waveLen: 1,
-			stagger: 0,
-			hsErr:   errors.New("tls: bad record MAC"),
-			wantCD:  true,
+			name:       "SingleIP",
+			host:       "proxy.track-single.test",
+			waveLen:    1,
+			stagger:    0,
+			hsErr:      errors.New("tls: bad record MAC"),
+			wantFailed: true,
+			wantHardCD: true,
 		},
 		{
-			name:    "Simultaneous",
-			host:    "proxy.track-simul.test",
-			waveLen: 2,
-			stagger: 0,
-			hsErr:   errors.New("wsarecv: connection reset by peer"),
-			wantCD:  true,
+			name:           "Simultaneous",
+			host:           "proxy.track-simul.test",
+			waveLen:        2,
+			stagger:        0,
+			hsErr:          errors.New("wsarecv: connection reset by peer"),
+			wantFailed:     true,
+			wantSoftDemote: true,
 		},
 		{
-			name:    "Staggered",
-			host:    "proxy.track-stagger.test",
-			waveLen: 2,
-			stagger: 150 * time.Millisecond,
-			hsErr:   errors.New("REALITY authentication failed"),
-			wantCD:  true,
+			name:       "Staggered",
+			host:       "proxy.track-stagger.test",
+			waveLen:    2,
+			stagger:    150 * time.Millisecond,
+			hsErr:      errors.New("REALITY authentication failed"),
+			wantFailed: true,
+			wantHardCD: true,
 		},
 		{
-			name:    "CanceledHandshakeNotPenalized",
-			host:    "proxy.track-cancel.test",
-			waveLen: 1,
-			stagger: 0,
-			hsErr:   context.Canceled,
-			wantCD:  false,
+			name:       "CanceledHandshakeNotPenalized",
+			host:       "proxy.track-cancel.test",
+			waveLen:    1,
+			stagger:    0,
+			hsErr:      context.Canceled,
+			wantFailed: false,
 		},
 	}
 
@@ -1772,6 +1777,9 @@ func TestProxyRaceTrackProxyConnAllReturnPaths(t *testing.T) {
 			cfg.BaseCooldown = 30 * time.Second
 			pool := resolver.NewProxyPoolResolver(base, cfg)
 			defer pool.Close()
+
+			// Seed ip2 so hard cooldown on ip1 is not released by single-IP survivor protection.
+			pool.RecordDialSuccess(tc.host, port, "", ip2, 20*time.Millisecond)
 
 			dialFn := NetDialerFunc(func(ctx context.Context, network, address string) (net.Conn, error) {
 				ipStr, _, _ := net.SplitHostPort(address)
@@ -1805,17 +1813,22 @@ func TestProxyRaceTrackProxyConnAllReturnPaths(t *testing.T) {
 			}
 
 			resolver.ReportProxyHandshakeResult(ctx, conn, tc.hsErr)
-			if gotFailed := resolver.ProxyConnHandshakeFailed(conn); gotFailed != tc.wantCD {
-				t.Fatalf("ProxyConnHandshakeFailed=%v, want %v", gotFailed, tc.wantCD)
+			if gotFailed := resolver.ProxyConnHandshakeFailed(conn); gotFailed != tc.wantFailed {
+				t.Fatalf("ProxyConnHandshakeFailed=%v, want %v", gotFailed, tc.wantFailed)
 			}
 
 			pool.Close()
 			primary, backup := pool.SelectCandidateWaves("tcp", tc.host, port, "", []netip.Addr{ip1, ip2}, nil)
-			if tc.wantCD {
+			switch {
+			case tc.wantHardCD:
 				if len(primary) != 1 || primary[0] != ip2 || len(backup) != 0 {
 					t.Fatalf("expected ip1 cooled down so primary=[%s] backup=[], got primary=%v backup=%v", ip2, primary, backup)
 				}
-			} else {
+			case tc.wantSoftDemote:
+				if len(primary) != 1 || primary[0] != ip2 || len(backup) != 1 || backup[0] != ip1 {
+					t.Fatalf("expected ip1 soft-demoted so primary=[%s] backup=[%s], got primary=%v backup=%v", ip2, ip1, primary, backup)
+				}
+			default:
 				if len(primary) != 2 || len(backup) != 0 {
 					t.Fatalf("expected canceled handshake not to penalize ip1 (2 primary, 0 backup), got primary=%v backup=%v", primary, backup)
 				}
